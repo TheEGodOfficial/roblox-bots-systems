@@ -1,3 +1,9 @@
+--[[
+MIT License
+
+Copyright (c) 2026 E God/Fred
+]]
+
 -- code.lua | BotControl v10 (Lua / Roblox Executor / FE-Compliant)
 --[[
 ╔══════════════════════════════════════════════════════════════════╗
