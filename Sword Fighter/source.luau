@@ -1,10 +1,4 @@
 --[[
-MIT License
-
-Copyright (c) 2026 E God/Fred
-]]
-
---[[
 	APEX BLADE  (Autonomous Sword Duelist)
 	Toggle: K (or UI header switch)
 
