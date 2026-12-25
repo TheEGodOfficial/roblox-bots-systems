@@ -26,7 +26,6 @@ local PREFIX = "!"
 local BOT_INDEX = 1
 local MAX_BOTS = 4
 
-local BASE = "https://raw.githubusercontent.com/TheEGodOfficial/roblox-bots-systems/refs/heads/main/"
 local NOVA_URL = "https://raw.githubusercontent.com/TheEGodOfficial/Nova-UI-Library/refs/heads/main/NovaUILib.lua"
 
 local Nova = loadstring(game:HttpGet(NOVA_URL))()
@@ -36,9 +35,9 @@ local function trim(s)
 end
 
 -- fetch + run a remote script, report failures in the UI instead of erroring silently
-local function runRemote(name, path)
+local function runRemote(name, url)
     local ok, err = pcall(function()
-        loadstring(game:HttpGet(BASE .. path))()
+        loadstring(game:HttpGet(url))()
     end)
     if ok then
         Nova.Notify{ Title = name, Text = "Script loaded.", Type = "success", Duration = 3 }
@@ -66,7 +65,7 @@ sfbTab:AddLabel("Loads the Sword Fighter bot script onto your character.")
 sfbTab:AddButton{
     Text = "Load Script",
     Callback = function()
-        runRemote("Sword Fight Bot", "Sword%20Fighter/source.luau")
+        runRemote("Sword Fight Bot", "https://raw.githubusercontent.com/TheEGodOfficial/roblox-bots-systems/refs/heads/main/Sword%20Fighter/source.luau")
     end,
 }
 
@@ -82,7 +81,7 @@ lkbTab:AddButton{
     Callback = function()
         env.GistToken = GistToken
         env.GistLink = GistLink
-        runRemote("Loop Kill Bot", "Loop%20Kill%20Sword%20Bot/source.luau")
+        runRemote("Loop Kill Bot", "https://raw.githubusercontent.com/TheEGodOfficial/roblox-bots-systems/refs/heads/main/Loop%20Kill%20Sword%20Bot/source.luau")
     end,
 }
 
@@ -137,7 +136,7 @@ acbTab:AddButton{
         env.Wandering = Wandering
         env.WanderDistance = WanderDistance
         env.WanderWait = WanderWait
-        runRemote("AI Chat Bot", "AI%20Chat%20Bot/source.luau")
+        runRemote("AI Chat Bot", "https://raw.githubusercontent.com/TheEGodOfficial/roblox-bots-systems/refs/heads/main/AI%20Chat%20Bot/source.luau")
     end,
 }
 
@@ -248,7 +247,7 @@ altTab:AddButton{
         env.PREFIX = PREFIX
         env.BOT_INDEX = BOT_INDEX
         env.MAX_BOTS = MAX_BOTS
-        runRemote("Alt Controller", "Bot%20Control/source.luau")
+        runRemote("Alt Controller", "https://raw.githubusercontent.com/TheEGodOfficial/roblox-bots-systems/refs/heads/main/Bot%20Control/source.luau")
     end,
 }
 
