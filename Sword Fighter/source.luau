@@ -5,239 +5,224 @@ Copyright (c) 2026 E God/Fred
 ]]
 
 --[[
-	APEX BLADE  (Autonomous Sword Duelist)
-	Toggle: K (or UI header switch)
+	SWORD BOT  (Executor Script)
+	Help: Executor > Script Editor > Run
+	Toggle:   K  (or click the switch in the UI)
 
-	Movement uses ONLY native Humanoid:Move() and Humanoid.Jump.
-	Zero WalkSpeed / JumpPower / JumpHeight / velocity / physics-mover edits.
-	Minimal CFrame rotation ONLY for close-range facing where AutoRotate cannot face while strafing.
+	Movement is done only with Humanoid:Move() and Humanoid.Jump.
+	No WalkSpeed / JumpPower changes, no teleporting, no velocity or physics objects.
+	Fairness: reaction delays, limited turn rate, and imperfect dodging.
+	Works with the Roblox toolbox "ClassicSword" (swings via Tool:Activate()).
+
+	UI: four tabs - Bot (target, session and lifetime stats), Debug (live state + event log), Games (lifetime
+	kills/assists per game), Settings (CONFIG table in the UI). CONFIG.UIScale resizes the card; getgenv().SwordBot:SetScale(n) does it live.
+
+	FILES (written through writefile into the CONFIG.ProfileFolder folder, "SwordBot" by default):
+	  profiles.json   what the bot has learned about each player's fighting habits, keyed by UserId. The folder is
+	                  shared by every game it runs in, so profiles carry over; saves merge with the file on disk.
+	  games.json      lifetime kills and assists per game (keyed by game id), summed across all servers of that game.
+	  SwordBot_config.json   for settings that are saved and is based on the CONFIG table.
+	Per-server numbers (X.sess) start from 0 on every join; the lifetime numbers come from games.json.
+
+	EXECUTOR FUNCTIONS AS OF NOW:
+	  gethui          UI is parked in a container hidden from game scripts
+	  getgenv         re-running the script cleans up the old copy; control it via getgenv().SwordBot
+	  readfile/writefile/isfile/isfolder/makefolder   profiles.json, SwordBot_config.json and games.json (see FILES)
+	  Drawing         on-screen line + label to the current target
+	  setclipboard    press CONFIG.CopyLogKey to copy the Debug log
+	  rconsole*       optional external console mirror of the log
+	  queueonteleport optional: re-run the bot after teleports
+	  firetouchinterest optional hit-registration assist (on by default, see CONFIG.TouchAssist)
+	  setfpscap       optional steadier frame rate
 ]]
-
-----------------------------------------------------------------------
--- EXECUTOR STEALTH & SERVICE RESOLUTION
-----------------------------------------------------------------------
-local cloneref = cloneref or function(obj) return obj end
-local function safeService(name)
-	local ok, svc = pcall(function() return game:GetService(name) end)
-	if ok and svc then return cloneref(svc) end
-	return nil
-end
-
-local function randomTag(len)
-	local chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	local out = table.create(len)
-	for i = 1, len do
-		local idx = math.random(1, #chars)
-		out[i] = chars:sub(idx, idx)
-	end
-	return table.concat(out)
-end
 
 ----------------------------------------------------------------------
 -- CONFIG
 ----------------------------------------------------------------------
-local X: { [string]: any } = {
-	alive = true,
-	conns = {},
-	logBuf = {},
-	all = {},
-	saved = {},
-	saveTimer = 0,
-	uiTag = randomTag(10),
-}
-local dlog = function(_msg: string) end
+local X = { conns = {}, logBuf = {}, all = {}, saved = {}, saveTimer = 0 }
 local CONFIG = {
 	Keybind = Enum.KeyCode.K,
 	StartEnabled = true,
 
 	SwordName = "ClassicSword",
-	SwordKeywords = { "sword", "blade", "katana", "saber", "foil", "rapier" },
+	SwordKeywords = { "sword", "blade", "katana", "saber" },
 
 	SearchRange = 250,       -- how far it looks for players
-	EquipRange = 32,         -- equips sword inside this distance
-	UnequipRange = 48,       -- unequips beyond this distance
+	EquipRange = 30,         -- equips sword inside this distance
+	UnequipRange = 45,       -- unequips beyond this distance
 	EngageRange = 16,        -- switches from pathing to close combat
-	AttackRange = 4.5,       -- studs (flat, root-to-root) within which it swings
-	AttackAngle = 45,        -- degrees in front of us that counts as "facing"
-	AttackCooldown = 0.28,   -- minimum swing cadence (tool.Enabled governs true ready state)
+	AttackRange = 4.2,       -- studs (flat, root-to-root) within which it swings; raise if it still stands too far
+	AttackAngle = 40,        -- degrees in front of us that counts as "facing"
+	AttackCooldown = 0.45,
 
-	ReactionMin = 0.02,      -- micro reaction floor
-	ReactionMax = 0.06,
-	MaxTurnRate = 620,       -- degrees per second (smooth, crisp pro flicks)
-	BackOffRange = 8,        -- studs: while retreating / backing off, step away from other armed players
-	FaceRange = 22,          -- studs: inside this it aligns facing for melee
+	ReactionMin = 0.03,      -- human-like delay before swinging
+	ReactionMax = 0.09,
+	MaxTurnRate = 480,       -- degrees per second (lower = calmer turning)
+	BackOffRange = 8,        -- studs: while retreating / backing off, step away from any OTHER player this close too
+	FaceRange = 20,          -- studs: inside this it turns to face the target (AutoRotate is off only then). 0 = never
 
-	NoSwordAttackChance = 0.30,
+	NoSwordAttackChance = 0.30, -- chance to attack someone with no sword (re-rolled periodically)
 	NoSwordRerollTime = 20,
 
-	FlankChance = 0.35,       -- tactical jump-over only when ground & opening favor it
-	FlankCooldown = 6,
+	FlankChance = 0.75,       -- jump over + backstab
+	FlankCooldown = 4,
 
-	Gank = true,
-	GankBusyRange = 12,
-	GankWeakBelow = 0.4,
-	GankBonus = { busy = 22, hurt = 12, weak = 18, turned = 6 },
-	GankLurk = true,
-	GankLurkRange = 13,
-	GankLurkMax = 5,
+	Gank = true,             -- ganking: prefer / ambush players who are busy fighting someone else, hurt, weak, or have their back turned
+	GankBusyRange = 12,      -- studs: another armed player this close to them = they're "busy"
+	GankWeakBelow = 0.4,     -- health fraction under which a player counts as an easy kill
+	GankBonus = { busy = 22, hurt = 12, weak = 18, turned = 6 }, -- how much each opening makes a player more attractive as a target (in studs of distance)
+	GankLurk = true,         -- wait just outside their fight until one of them is hurt, then strike (false = strike straight away)
+	GankLurkRange = 13,      -- studs: where it waits
+	GankLurkMax = 6,         -- seconds it waits before striking anyway
 
-	SkipUnkillable = true,
-	UnkillableFightTime = 12,
-	UnkillableSwings = 10,
-	UnkillableMaxDrop = 0.08,
-	UnkillableBanTime = 60,
+	SkipUnkillable = true,   -- drop a target that just won't die (god mode / endless health / heals it all back / spawn protection) and pick someone else
+	UnkillableFightTime = 12, -- seconds actually trading in melee range with them before judging
+	UnkillableSwings = 10,   -- ...and at least this many of our swings in reach
+	UnkillableMaxDrop = 0.08, -- ...and their health never fell more than this fraction of max below where it started
+	UnkillableBanTime = 60,  -- seconds to leave that player alone afterwards
+	DodgeChance = 0.9,       -- chance to sidestep when it sees you swing (raised by request: dodges more; learning still adjusts it per player)
+	ComboLunge = false,      -- quick second click (classic sword lunge) on EVERY swing
+	LungeBeyond = 3.4,       -- studs: swings from further than this get the lunge click for extra reach (nil = off)
 
-	-- Pro Combat Engine
-	AutoLunge = true,         -- ClassicSword double-click Lunge (30 dmg vs 10 slash)
-	ComboLunge = true,        -- chain Lunge on primary exchanges
-	LungeBeyond = 2.6,        -- studs: swings beyond this trigger Lunge
-	TipSpacing = true,        -- micro-space at enemy tip (~4.6 studs) & counter-lunge their recovery
-	LungeWiggle = true,       -- lateral blade sweep + micro-oscillation during active lunge frames
-	BladeAlignOffset = 0.85,  -- studs: offset aim left to center our right-hand blade on target torso
-	DodgeChance = 0.92,
-	HitAndRun = true,
-	HitAndRunTime = 0.24,     -- post-lunge recovery disengage (never interrupts active lunge)
-	GuardHold = false,        -- pros micro-space & counter instead of standing frozen
-
-	RetreatBelow = 0.35,
+	RetreatBelow = 0.40,     -- back off when own health fraction is below this (also: when ~1.6 average hits from death)
 	RetreatUntil = 0.70,
-	RetreatMax = 10,
-	FeintChance = 0.55,
-	ChatMessages = false,     -- stealth default: silent unless explicitly enabled
-	ChatSessionSummary = false,
-	ChatCooldown = 10,
-	ChatMilestones = { 1, 3, 5, 10, 15, 20, 25, 30, 40, 50, 75, 100 },
-	ChatStreaks = { 3, 5, 7, 10, 15 },
-	ChatKDFlips = true,
-	ChatHighPing = 200,
-	ChatLowFps = 30,
-	ChatOnlyInFights = true,
-	ChatMean = false,
-	ChatTauntChance = 0.3,
-	ChatTauntCooldown = 25,
-	ChatStyleLines = true,
-	ChatStats = true,
-	ChatStatEvery = 8,
-	ChatUptimeEvery = 300,
-	ChatAdaptLines = true,
-	ChatAdaptCooldown = 15,
-	ReachCheck = true,
-	ReachFarStuds = 7,
-	ReachMinSamples = 6,
-	ReachFarRatio = 0.6,
-	ReachChatLines = false,
-	FootprintCheck = true,
-	MinSwitchTime = 2.0,
-	OutnumberedBelow = 0.70,
+	RetreatMax = 12,         -- seconds a retreat can last (health regenerates slowly)
+	FeintChance = 0.5,       -- when in striking range, chance to try a feint (lure a whiff or a dodge); one try per ~0.8s
+	ChatMessages = true,     -- post stat lines in chat (kills, deaths, streaks, K/D, ping, FPS). false = never chats
+	ChatSessionSummary = true, -- post a session summary in chat when the bot is switched off
+	ChatCooldown = 10,      -- seconds between chat lines. Lines that come in during the cooldown wait in a queue (up to 13) and go out in order        -- seconds between chat lines. Lines that are due wait in a short queue instead of being dropped
+	ChatMilestones = { 1, 3, 5, 10, 15, 20, 25, 30, 40, 50, 75, 100 }, -- kill / death counts that get a line (overall and per player)
+	ChatStreaks = { 3, 5, 7, 10, 15 }, -- kill streaks (in a row) that get a line
+	ChatKDFlips = true,      -- say when overall K/D crosses 1.0 (at most once a minute)
+	ChatHighPing = 200,     -- ms: say so once when ping stays above this for ~3 seconds (re-arms after it drops well below)
+	ChatLowFps = 30,        -- frames per second: say so once when it stays below this for ~3 seconds (re-arms after it recovers)
+	ChatOnlyInFights = true, -- only mention ping / FPS while the bot is in a fight
+	ChatMean = true,         -- playful teasing after kills and losses (about the game only, never the person)
+	ChatTauntChance = 0.3,   -- chance that a kill or a loss gets a line
+	ChatTauntCooldown = 25,  -- seconds between teasing lines
+	ChatStyleLines = true,   -- say what style a player seems to have (once per style per player)
+	ChatStats = true,        -- extra stat lines every ChatStatEvery kills, plus an uptime line
+	ChatStatEvery = 8,       -- kills between stat lines
+	ChatUptimeEvery = 300,   -- seconds between uptime lines
+	ChatAdaptLines = true,   -- say when the bot changes how it fights a player (learned adaptations)
+	ChatAdaptCooldown = 15,  -- seconds between adaptation lines
+	ReachCheck = true,       -- watch for hits that land from further away than a sword can reach (reach exploits)
+	ReachFarStuds = 7,       -- a hit from further than this many studs counts as "far" (sword reach is ~4.2, plus lag)
+	ReachMinSamples = 6,     -- far-or-near hits needed before a player can be flagged
+	ReachFarRatio = 0.6,     -- share of their hits that must be far before we flag them
+	ReachChatLines = true,   -- say so in chat when a player is flagged, and every 10 far hits after that
+	FootprintCheck = true,   -- clanker-style: a spot only counts as safe if the floor is under all four sides of the body too
+	MinSwitchTime = 2.5,     -- keep a target at least this long before switching (unless it's gone or we're not fighting)
+	OutnumberedBelow = 0.75, -- retreat when 2+ armed players are on top of us and health is under this
 
-	WanderMinDist = 25,
+	WanderMinDist = 25,      -- wander goal distance range (studs) when nobody is in range
 	WanderMaxDist = 70,
-	WanderPause = { 1, 3.0 },
+	WanderPause = { 1, 3.5 },-- idle pause (seconds) after reaching a wander spot
 
-	AgentRadius = 1.0,
-	AgentHeight = 5,
-	WaypointSpacing = 3,
-	RouteRepathBlocked = true,
-	PathRetryNarrow = true,
-	PathNarrowRadius = 0.6,
-	BodySweep = true,
-	PathGoalSnap = true,
-	ChaseTurnRate = 480,
-	ChaseSnapAngle = 70,
-	DebugLog = true,
-	DebugPrint = false,
-	DebugMaxLines = 250,
+	AgentRadius = 1.0,       -- pathfinding clearance from edges/walls. Paths narrower than ~2x this can't be pathed by Roblox (1.0 = ~2 studs wide; was 1.5, which refused narrow paths)
+	AgentHeight = 5,         -- studs: the body height Roblox plans routes for (lower = fits under lower gaps)
+	WaypointSpacing = 3,     -- studs between route points: denser = tighter corners, a little more compute
+	RouteRepathBlocked = true, -- re-route as soon as Roblox reports a waypoint on the route is blocked
+	HitAndRun = true,        -- MOVE: after a swing, step straight back for a moment (they swing into air, you're out of reach)
+	HitAndRunTime = 0.3,     -- seconds of step-back after each swing
+	GuardHold = true,        -- MOVE: when they rush in at mid range while facing us, hold ground and let them walk into our swing
+	PathRetryNarrow = true,  -- if no route at full AgentRadius, try once more with a narrower body
+	PathNarrowRadius = 0.6,  -- studs: the narrower body used for that retry
+	BodySweep = true,        -- sweep a body-width box along route legs and the chase line: re-route if a wall blocks the body
+	PathGoalSnap = true,     -- if no route to the goal, raycast down to the real floor under it (and a ring of spots around it) and try those
+	ChaseTurnRate = 420,     -- degrees/sec: max heading change while chasing/wandering (kills pathfinding twitch)
+	ChaseSnapAngle = 70,     -- degrees: heading changes bigger than this (corners, U-turns after a re-path) happen instantly instead of being eased
+	DebugLog = true,         -- log bot events (mode changes, paths, fake floors, dodges, jumps) into the Debug tab
+	DebugPrint = false,      -- also print those events to the Output window
+	DebugMaxLines = 250,     -- how many lines the Debug tab keeps
 
-	AvoidFakeFloors = true,
-	FakeFloorStrict = true,
-	AvoidUnstableFloors = true,
-	EscapeUnstableFloors = true,
-	EscapeRadius = 15,
-	UnstableHold = 3,
-	BlinkerHold = 10,
-	GhostMaxTransparency = 0.9,
+	AvoidFakeFloors = true,  -- won't step onto visible floor-like parts you can't actually stand on (CanCollide off / collision group)
+	FakeFloorStrict = true,  -- true = ALSO avoid them when real ground is right underneath (so they're always flagged); false = only when there's nothing solid below
+	AvoidUnstableFloors = true, -- also avoid floors that are fading out or toggling CanCollide (disappearing platforms), even while still solid
+	EscapeUnstableFloors = true, -- if the floor UNDER us turns unstable, run/jump to the nearest stable ground first
+	EscapeRadius = 15,       -- studs: how far it will look for stable ground to escape to
+	UnstableHold = 3,        -- seconds a floor stays flagged after it last faded / toggled
+	BlinkerHold = 10,        -- ...if it has changed 3+ times (a floor that keeps vanishing and returning)
+	GhostMaxTransparency = 0.9, -- CanCollide-off parts MORE transparent than this are ignored (invisible trigger zones aren't floors)
 	LedgeAvoidance = true,
-	JumpClearance = 0.4,
-	MaxDrop = 30,
-	CasualDrop = 9,
-	ShortcutLookahead = 30,
-	ShortcutMinSave = 1.5,
-	ShortcutHeavy = 14,
-	PathService = true,
-	PfDropCost = 1.8,
-	PfJumpCost = 2.2,
-	JumpMaxCells = 3,
-	LedgeRun = 4.5,
-	RouteDrop = 30,
-	CommitDrops = true,
-	SkipThinObstacles = true,
-	CrackWidth = 2.5,
-	WalkStep = 2,
-	UnreachableBanTime = 10,
-	RouteCheckEvery = 0.5,
+	JumpClearance = 0.4,     -- studs shaved off max jump height when judging a jump shortcut (lower = tries higher ledges)
+	MaxDrop = 30,            -- studs: drops up to this far are OK to walk/jump down; beyond it counts as a ledge/void
+	CasualDrop = 9,          -- studs: drops up to this are taken freely. Deeper drops (up to MaxDrop) are only taken when they land near the player it's chasing, or the route goes there
+	ShortcutLookahead = 30,  -- how many path waypoints ahead it scans for shortcuts (walk or jump)
+	ShortcutMinSave = 1.5,   -- studs a shortcut must save to be taken (was 3: too strict for tight zig-zags)
+	ShortcutHeavy = 14,      -- how many shortcut candidates get the full walk test per check (was 8)
+	PathService = true,      -- Roblox PathfindingService plans every route
+	PfDropCost = 1.8,        -- grid search: cost multiplier for drops deeper than CasualDrop (discourages needless drops)
+	PfJumpCost = 2.2,        -- grid search: cost multiplier for jumps (up, or across a gap)
+	JumpMaxCells = 3,        -- grid search: widest gap it will jump, in cells (3 cells = 9 studs, if the jump can reach it)
+	LedgeRun = 4.5,          -- studs: start a ledge climb this far out (a run-up gets it up), instead of stopping at the foot of it
+	RouteDrop = 30,          -- studs: drops on a route are taken up to this; whether the landing is real is checked on the floor itself (see X.legHasGap / X.supportedAt)
+	CommitDrops = true,      -- at a ledge, drop straight off it (no side-steering) once the landing is checked for void
+	SkipThinObstacles = true, -- rails / bars / lids above the floor (fence tops) are not ground: look through them
+	CrackWidth = 2.5,        -- studs: a gap in the floor this narrow or less can be stepped across (floor on both sides, same height)
+	WalkStep = 2,            -- studs between the floor checks along a walked leg (narrower = catches smaller gaps, costs more)
+	UnreachableBanTime = 10, -- seconds to leave alone an elevated player we can't get up to (instead of walking under them)
+	RouteCheckEvery = 0.5,   -- seconds between checks that the route is still over solid ground (void / vanished floor -> re-route)
 
-	-- Executor & UI
-	HiddenUI = true,         -- gethui() / protect_gui
-	AnimateUI = true,
-	UIScale = 0.85,
-	CompactHUD = false,
-	SaveProfiles = true,
+	-- executor features
+	HiddenUI = true,         -- gethui(): hide the card from game scripts
+	AnimateUI = true,        -- smooth GUI animations (false = everything snaps instantly)
+	UIScale = 0.65,          -- size of the whole card (1 = full size, 0.7 = smaller). Live: getgenv().SwordBot:SetScale(0.7)
+	SaveProfiles = true,     -- readfile/writefile: remember how each player fights across sessions
 	ProfileFolder = "SwordBot",
-	AutosaveEvery = 30,
-	Overlay = true,          -- Drawing HUD tracer + corner bracket
-	CopyLogKey = Enum.KeyCode.L,
-	ExecConsole = false,
-	RequeueOnTeleport = true,
-	TouchAssist = false,     -- stealth default: pure native hitboxes unless explicitly toggled on
-	TouchAssistChance = 0.5,
-	TouchAssistDelay = { 0.08, 0.18 },
-	TouchAssistCooldown = 0.85,
-	FpsCap = 144,
-	Tryhard = true,
-	TryhardReactionScale = 0.6,
-	Rest = true,
-	RestBelow = 0.5,
+	AutosaveEvery = 30,      -- seconds between profile saves
+	Overlay = true,          -- Drawing: line + label to the current target
+	CopyLogKey = Enum.KeyCode.L, -- setclipboard: copies the Debug log (nil = off)
+	ExecConsole = false,     -- rconsole: mirror the log into an external console window
+	RequeueOnTeleport = true,  -- queueonteleport: needs the script saved as workspace/SwordBot/SwordBot.lua
+	TouchAssist = true,      -- firetouchinterest to help near-miss swings register (still only swings inside AttackRange)
+	TouchAssistChance = 0.6, -- fraction of swings that get assisted (assisting every swing looks robotic)
+	TouchAssistDelay = { 0.08, 0.2 }, -- seconds after the swing starts, roughly when the blade would be mid-arc
+	TouchAssistCooldown = 0.8, -- minimum seconds between assisted hits
+	FpsCap = 144,            -- frames per second cap (nil = leave alone)
+	Tryhard = true,          -- tougher play: faster reactions, commit harder when winning the trade, retreat earlier when losing it
+	TryhardReactionScale = 0.7,
+	Rest = true, RestBelow = 0.5, -- hurt and nobody armed nearby: stand still and regenerate instead of wandering into fights -- multiplies reaction time when Tryhard is on (lower = faster)
 
+	-- flung recovery: if the character gets launched (by an exploiter or a fling part) the bot stops, waits to land,
+	-- and if it can't get back it turns itself off. It never breaks joints or forces a respawn; a client can't do that.
 	FlingRecovery = true,
-	FlingDistance = 150,
-	FlingSpeed = 60,
-	FlingVoidY = -150,
-	FlingMapBound = 2000,
-	FlingMaxWait = 4,
+	FlingDistance = 150,     -- studs: airborne and this far (flat) from the last safe spot = flung
+	FlingSpeed = 60,         -- studs/sec: and moving at least this fast
+	FlingVoidY = -150,       -- below this height = outside the map
+	FlingMapBound = 2000,    -- studs from the origin = outside the map
+	FlingMaxWait = 4,        -- seconds to land before the bot resets its character
 }
 
--- Config persistence inside ProfileFolder/config.json (with legacy SwordBot_config.json fallback)
+-- SAVING: the Config tab's values are kept in SwordBot_config.json when the executor can read/write files.
+-- Without file support (readfile/writefile missing) everything still works, it just isn't remembered.
 do
-	local HttpService = safeService("HttpService")
-	local SAVE_FILE = CONFIG.ProfileFolder .. "/config.json"
-	local LEGACY_FILE = "SwordBot_config.json"
+	local HttpService = game:GetService("HttpService")
+	local SAVE_FILE = "SwordBot_config.json"
 	X.configDefaults = {}
 	for k, v in pairs(CONFIG) do
 		if type(v) == "boolean" or type(v) == "number" then X.configDefaults[k] = v end
 	end
-	if readfile and isfile and HttpService then
-		local path = isfile(SAVE_FILE) and SAVE_FILE or (isfile(LEGACY_FILE) and LEGACY_FILE or nil)
-		if path then
-			local ok, data = pcall(readfile, path)
-			if ok and type(data) == "string" and data ~= "" then
-				local ok2, t = pcall(function() return HttpService:JSONDecode(data) end)
-				if ok2 and type(t) == "table" then
-					for k, v in pairs(t) do
-						if k == "UIScale" and (t._v or 0) < 3 then
-							-- apply new UI scale default
-						elseif type(CONFIG[k]) == type(v) and (type(v) == "boolean" or type(v) == "number") then
-							CONFIG[k] = v
-						end
+	if readfile and isfile then
+		local ok, data = pcall(function()
+			if isfile(SAVE_FILE) then return readfile(SAVE_FILE) end
+		end)
+		if ok and type(data) == "string" and data ~= "" then
+			local ok2, t = pcall(function() return HttpService:JSONDecode(data) end)
+			if ok2 and type(t) == "table" then
+						for k, v in pairs(t) do
+					if k == "UIScale" and t._v ~= 2 then
+						-- saves from before the new default: ignore their UIScale so the current default applies
+					elseif type(CONFIG[k]) == type(v) and (type(v) == "boolean" or type(v) == "number") then
+						CONFIG[k] = v
 					end
 				end
 			end
 		end
 	end
+	-- returns true when the file was written
 	function X.saveConfig(tbl)
-		if not (writefile and HttpService) then return false end
-		if isfolder and makefolder and not isfolder(CONFIG.ProfileFolder) then
-			pcall(makefolder, CONFIG.ProfileFolder)
-		end
+		if not writefile then return false end
 		local ok, json = pcall(function() return HttpService:JSONEncode(tbl) end)
 		if not ok then return false end
 		return (pcall(writefile, SAVE_FILE, json))
@@ -248,40 +233,37 @@ end
 ----------------------------------------------------------------------
 -- SERVICES / HELPERS
 ----------------------------------------------------------------------
-local Players = safeService("Players")
-local RunService = safeService("RunService")
-local UserInputService = safeService("UserInputService")
-local PathfindingService = safeService("PathfindingService")
-local TweenService = safeService("TweenService")
-local Workspace = safeService("Workspace")
-local GuiService = safeService("GuiService")
-local HttpService = safeService("HttpService")
-local StatsService = safeService("Stats")
-local MarketplaceService = safeService("MarketplaceService")
-local TextChatService = safeService("TextChatService")
-local ReplicatedStorage = safeService("ReplicatedStorage")
-local TextService = safeService("TextService")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local PathfindingService = game:GetService("PathfindingService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+local GuiService = game:GetService("GuiService")
 
-local player = cloneref(Players.LocalPlayer)
+local player = Players.LocalPlayer
 local UP = Vector3.yAxis
 
+
 ----------------------------------------------------------------------
--- EXECUTOR FEATURES
+-- EXECUTOR FEATURES (functions come from the plugin)
 ----------------------------------------------------------------------
+-- checks: a feature is skipped (not an error) when the plugin doesn't provide its function
 X.genv = getgenv and getgenv() or nil
 X.hasFiles = (isfile and readfile and writefile and isfolder and makefolder) and true or false
 X.fps = 60
+-- ping in ms (Roblox's own network stat; shows "-" if it isn't available)
 function X.ping()
-	if not StatsService then return nil end
 	local ok, v = pcall(function()
-		return StatsService.Network.ServerStatsItem["Data Ping"]:GetValue()
+		return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
 	end)
 	return ok and type(v) == "number" and math.floor(v + 0.5) or nil
 end
 function X.resetStats()
 	X.stats = {
 		activates = 0, assists = 0, assistSkips = 0, escapes = 0, saves = 0, lastSaveAt = nil,
-		swings = 0, lunges = 0, hits = 0, dealt = 0, taken = 0, dodges = 0, ganks = 0, jumps = 0, stuck = 0, twitches = 0, targets = 0,
+		swings = 0, hits = 0, dealt = 0, taken = 0, dodges = 0, ganks = 0, jumps = 0, stuck = 0, twitches = 0, targets = 0,
+		-- extra stats
 		engages = 0, wins = 0, losses = 0, ttkSum = 0, ttkCount = 0,
 		swSeen = 0, dodgedSw = 0, punishes = 0, wiggles = 0,
 		combatTime = 0, distSum = 0, combatFrames = 0,
@@ -316,6 +298,7 @@ end
 
 -- learned profiles saved to disk: plain numbers only, keyed by UserId
 do
+	local HttpService = game:GetService("HttpService")
 	local file = CONFIG.ProfileFolder .. "/profiles.json"
 	local function ensureFolder()
 		if not isfolder(CONFIG.ProfileFolder) then makefolder(CONFIG.ProfileFolder) end
@@ -369,6 +352,8 @@ end
 -- LIFETIME KILLS / ASSISTS PER GAME: every server of the same game adds to ONE total, saved in SwordBot/games.json
 -- (the per-server numbers stay in X.sess and start from 0 on every join)
 do
+	local HttpService = game:GetService("HttpService")
+	local MarketplaceService = game:GetService("MarketplaceService")
 	local file = CONFIG.ProfileFolder .. "/games.json"
 	local GM = { data = {}, pending = { kills = 0, assists = 0 }, metaDirty = false, visitPending = false }
 	X.games = GM
@@ -444,7 +429,6 @@ do
 
 	-- the game's name (async: GetProductInfo can yield or fail, e.g. in an unpublished place)
 	task.spawn(function()
-		if not MarketplaceService then return end
 		local ok, info = pcall(function() return MarketplaceService:GetProductInfo(game.PlaceId) end)
 		local name = ok and type(info) == "table" and type(info.Name) == "string" and info.Name or ""
 		if name == "" then name = (game.Name ~= "" and game.Name ~= "Game") and game.Name or "Unknown game" end
@@ -457,63 +441,37 @@ do
 	end)
 end
 
--- Drawing overlay: cyber-tactical tracer, corner reticle & state badge
+-- Drawing overlay: line from the bottom of the screen to the target + a small label
 do
-	local line, label, boxTL, boxTR, boxBL, boxBR
-	local function mkLine(th)
-		local l = Drawing.new("Line")
-		l.Thickness, l.Color, l.Transparency, l.Visible = th or 1.5, Color3.fromRGB(56, 189, 248), 0.9, false
-		return l
-	end
+	local line, label
 	if CONFIG.Overlay and Drawing and Drawing.new then
-		line = mkLine(1.25)
-		boxTL, boxTR, boxBL, boxBR = mkLine(1.6), mkLine(1.6), mkLine(1.6), mkLine(1.6)
+		line = Drawing.new("Line")
+		line.Thickness, line.Color, line.Transparency, line.Visible = 1.5, Color3.fromRGB(52, 211, 153), 1, false
 		label = Drawing.new("Text")
-		label.Size, label.Center, label.Outline, label.Color, label.Visible = 13, true, true, Color3.fromRGB(224, 242, 254), false
+		label.Size, label.Center, label.Outline, label.Color, label.Visible = 14, true, true, Color3.new(1, 1, 1), false
 	end
-	local function setBracket(corners, x1, y1, x2, y2, s, col)
-		local tl, tr, bl, br = corners[1], corners[2], corners[3], corners[4]
-		-- draw 4 crisp L-ticks via single diagonal/edge lines: top-left, top-right, bottom-left, bottom-right
-		tl.From, tl.To, tl.Color, tl.Visible = Vector2.new(x1, y1), Vector2.new(x1 + s, y1), col, true
-		tr.From, tr.To, tr.Color, tr.Visible = Vector2.new(x2 - s, y1), Vector2.new(x2, y1), col, true
-		bl.From, bl.To, bl.Color, bl.Visible = Vector2.new(x1, y2), Vector2.new(x1 + s, y2), col, true
-		br.From, br.To, br.Color, br.Visible = Vector2.new(x2 - s, y2), Vector2.new(x2, y2), col, true
-	end
-	local function hideAll()
-		if line then line.Visible = false end
-		if label then label.Visible = false end
-		for _, b in ipairs({ boxTL, boxTR, boxBL, boxBR }) do
-			if b then b.Visible = false end
-		end
-	end
-	function X.overlay(isOn, tgt, root, modeName, d, threatAlert)
+	function X.overlay(isOn, tgt, root, modeName, d)
 		if not line then return end
-		if not CONFIG.Overlay then hideAll() return end
 		local cam = Workspace.CurrentCamera
 		if isOn and tgt and root and root.Parent and cam then
 			local p, onScreen = cam:WorldToViewportPoint(root.Position)
 			if onScreen and p.Z > 0 then
-				local col = threatAlert and Color3.fromRGB(248, 113, 113) or Color3.fromRGB(56, 189, 248)
-				line.From = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y - 6)
+				line.From = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y)
 				line.To = Vector2.new(p.X, p.Y)
-				line.Color = col
 				line.Visible = true
-				local half = math.clamp(420 / math.max(p.Z, 4), 10, 44)
-				setBracket({ boxTL, boxTR, boxBL, boxBR }, p.X - half, p.Y - half * 1.35, p.X + half, p.Y + half * 1.35, math.max(6, half * 0.45), col)
-				label.Text = string.format("%s  •  %s  •  %.1f", tgt.DisplayName or tgt.Name, tostring(modeName), d)
-				label.Color = col
-				label.Position = Vector2.new(p.X, p.Y - half * 1.35 - 18)
+				label.Text = string.format("%s  [%s]  %.0f", tgt.Name, tostring(modeName), d)
+				label.Position = Vector2.new(p.X, p.Y - 34)
 				label.Visible = true
 				return
 			end
 		end
-		hideAll()
+		line.Visible = false
+		label.Visible = false
 	end
 	function X.removeOverlay()
-		for _, dObj in ipairs({ line, label, boxTL, boxTR, boxBL, boxBR }) do
-			if dObj then pcall(function() dObj:Remove() end) end
-		end
-		line, label, boxTL, boxTR, boxBL, boxBR = nil, nil, nil, nil, nil, nil
+		if line then line:Remove() end
+		if label then label:Remove() end
+		line, label = nil, nil
 	end
 end
 
@@ -549,6 +507,7 @@ local enabled = false
 local character, humanoid, hrp
 
 local target, tChar, tHum, tHrp, profile
+local diedConn
 local history, tVel, lastSample = {}, Vector3.zero, 0
 local targetArmed = false
 
@@ -905,28 +864,19 @@ function X.chat.send(msg)
 	if X.chat.pumping then return end
 	X.chat.pumping = true
 	task.spawn(function()
-		while X.alive and #X.chat.queue > 0 do
+		while #X.chat.queue > 0 do
 			local wait = CONFIG.ChatCooldown - (time() - X.chat.lastAt)
 			if wait > 0 then task.wait(wait) end
-			if not X.alive then break end
 			local m = table.remove(X.chat.queue, 1)
 			if m then
 				task.wait(rand(0.8, 2)) -- like a person typing
-				if not X.alive then break end
 				X.chat.lastMsg, X.chat.lastAt = m, time()
-				local sent = false
-				if TextChatService then
-					sent = pcall(function()
-						local chans = TextChatService:FindFirstChild("TextChannels")
-						local ch = chans and (chans:FindFirstChild("RBXGeneral") or chans:FindFirstChildOfClass("TextChannel"))
-						if ch then ch:SendAsync(m) else error("no channel") end
-					end)
-				end
-				if not sent and ReplicatedStorage then
+				local sent = pcall(function()
+					game:GetService("TextChatService").TextChannels.RBXGeneral:SendAsync(m)
+				end)
+				if not sent then
 					pcall(function()
-						local ev = ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
-						local say = ev and ev:FindFirstChild("SayMessageRequest")
-						if say then say:FireServer(m, "All") end
+						game:GetService("ReplicatedStorage"):WaitForChild("DefaultChatSystemChatEvents"):WaitForChild("SayMessageRequest"):FireServer(m, "All")
 					end)
 				end
 				if X.log then X.log("chat: " .. m) end
@@ -1959,7 +1909,7 @@ local function predictedPosition(now, lead)
 		local h, cur, sum = lead / 4, v, Vector3.zero
 		for _ = 1, 4 do
 			sum += cur * h
-			cur = rotY(cur, -w * h)
+			cur = CFrame.fromAxisAngle(Vector3.yAxis, w * h) * cur
 		end
 		disp = sum
 	end
@@ -2179,12 +2129,13 @@ local function pickTarget()
 	return best
 end
 
-local card, dbg, overLog, setLive, gui, mainPage, paintSwitch, showTarget, switch, trackMode, updateUI
-local ON, OFF = Color3.fromRGB(16, 230, 160), Color3.fromRGB(52, 62, 82)
+local card, dbg, overLog, setLive, dlog, gui, mainPage, paintSwitch, showTarget, switch, trackMode, updateUI  -- UI names used by the game logic below (kept at top level on purpose)
 do
 ----------------------------------------------------------------------
--- UI (GLASS-CYBER TACTICAL HUD)
+-- UI
 ----------------------------------------------------------------------
+-- UI work must never stop the bot. A UI call that fails (e.g. "cannot access 'Instance' (lacking capability Plugin)")
+-- is logged once and skipped, so the combat loop keeps running.
 function X.uiCall(f, ...)
 	local ok, err = pcall(f, ...)
 	if not ok and not X.uiErrShown then
@@ -2199,28 +2150,29 @@ local function make(class, props, parent)
 	return o
 end
 
-local BG = Color3.fromRGB(9, 12, 20)
-local BG_END = Color3.fromRGB(14, 19, 32)
-local PANEL = Color3.fromRGB(17, 23, 38)
-local PANEL2 = Color3.fromRGB(24, 33, 54)
-local ACCENT = Color3.fromRGB(56, 189, 248)
-local ACCENT2 = Color3.fromRGB(139, 92, 246)
-local TEXT = Color3.fromRGB(241, 245, 249)
-local SUB = Color3.fromRGB(148, 163, 184)
-local MUTED = Color3.fromRGB(88, 102, 128)
+local BG = Color3.fromRGB(14, 16, 24)
+local PANEL = Color3.fromRGB(26, 29, 42)
+local ACCENT = Color3.fromRGB(124, 140, 255)
+local TEXT = Color3.fromRGB(240, 242, 250)
+local SUB = Color3.fromRGB(150, 156, 180)
+local ON = Color3.fromRGB(52, 211, 153)
+local OFF = Color3.fromRGB(64, 68, 88)
+local MUTED = Color3.fromRGB(95, 100, 122)
 local WARN = Color3.fromRGB(251, 191, 36)
 local BAD = Color3.fromRGB(248, 113, 113)
 
 ----------------------------------------------------------------------
--- GUI ANIMATION HELPERS
+-- GUI ANIMATION HELPERS (they live on X so they don't use up top-level locals)
 ----------------------------------------------------------------------
 X.ui = {}
 do
 	local ui = X.ui
-	local running = setmetatable({}, { __mode = "k" })
-	local STROKE = Color3.fromRGB(48, 64, 96)
-	ui.compact = CONFIG.CompactHUD == true
+	local running = setmetatable({}, { __mode = "k" }) -- object -> { [property list] = tween }
+	local STROKE = Color3.fromRGB(60, 64, 84)
 
+	-- tween(obj, seconds, props, style, direction, delay)
+	-- A new tween of the same properties on the same object cancels the old one, so quick changes never fight.
+	-- CONFIG.AnimateUI = false makes everything instant.
 	function ui.tween(obj, t, props, style, dir, delay)
 		if CONFIG.AnimateUI == false then
 			for k, v in pairs(props) do obj[k] = v end
@@ -2239,11 +2191,12 @@ do
 		return tw
 	end
 
+	-- press feedback: the button squeezes toward its centre and springs back (touch works too)
 	function ui.pressable(btn, hoverColor, baseColor)
 		local size, pos = btn.Size, btn.Position
-		local dx, dy = size.X.Offset * 0.04, size.Y.Offset * 0.06
+		local dx, dy = size.X.Offset * 0.05, size.Y.Offset * 0.07
 		local function set(down)
-			ui.tween(btn, down and 0.06 or 0.22, {
+			ui.tween(btn, down and 0.07 or 0.24, {
 				Size = down and UDim2.new(size.X.Scale, size.X.Offset - dx * 2, size.Y.Scale, size.Y.Offset - dy * 2) or size,
 				Position = down and UDim2.new(pos.X.Scale, pos.X.Offset + dx, pos.Y.Scale, pos.Y.Offset + dy) or pos,
 			}, down and Enum.EasingStyle.Quad or Enum.EasingStyle.Back)
@@ -2252,35 +2205,32 @@ do
 		btn.MouseButton1Up:Connect(function() set(false) end)
 		btn.MouseLeave:Connect(function()
 			set(false)
-			if hoverColor and baseColor then ui.tween(btn, 0.15, { BackgroundColor3 = baseColor }) end
+			if hoverColor then ui.tween(btn, 0.15, { BackgroundColor3 = baseColor }) end
 		end)
 		if hoverColor then
 			btn.MouseEnter:Connect(function() ui.tween(btn, 0.15, { BackgroundColor3 = hoverColor }) end)
 		end
 	end
 
+	-- on/off: status dot + radar ping, card border colour and a slow "breathing" glow while the bot runs
 	function ui.setRunning(on)
 		local animate = CONFIG.AnimateUI ~= false
 		if ui.dot then ui.tween(ui.dot, 0.25, { BackgroundColor3 = on and ON or OFF }) end
-		if ui.statusBadge then
-			ui.statusBadge.Text = on and "ONLINE" or "STANDBY"
-			ui.tween(ui.statusBadge, 0.25, { TextColor3 = on and ON or MUTED })
-		end
 		if ui.stroke then
-			ui.tween(ui.stroke, 0.4, { Color = on and ACCENT:Lerp(ON, 0.45) or STROKE })
+			ui.tween(ui.stroke, 0.4, { Color = on and STROKE:Lerp(ON, 0.55) or STROKE })
 			if ui.breathe then ui.breathe:Cancel() ui.breathe = nil end
 			if on and animate then
-				ui.breathe = TweenService:Create(ui.stroke, TweenInfo.new(1.8, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { Transparency = 0.65 })
+				ui.breathe = TweenService:Create(ui.stroke, TweenInfo.new(1.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { Transparency = 0.7 })
 				ui.breathe:Play()
 			else
-				ui.tween(ui.stroke, 0.3, { Transparency = 0.25 })
+				ui.tween(ui.stroke, 0.3, { Transparency = 0.2 })
 			end
 		end
 		if ui.ring then
 			if ui.pulse then ui.pulse:Cancel() ui.pulse = nil end
 			ui.ring.Size, ui.ring.BackgroundTransparency = UDim2.fromOffset(8, 8), 1
 			if on and animate then
-				ui.ring.BackgroundTransparency = 0.4
+				ui.ring.BackgroundTransparency = 0.45
 				ui.pulse = TweenService:Create(ui.ring, TweenInfo.new(1.4, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, -1),
 					{ Size = UDim2.fromOffset(26, 26), BackgroundTransparency = 1 })
 				ui.pulse:Play()
@@ -2289,37 +2239,34 @@ do
 	end
 
 	ui.modeColor = {
-		Idle = SUB, Wandering = SUB, Chasing = Color3.fromRGB(96, 165, 250), Circling = ACCENT,
+		Idle = SUB, Wandering = SUB, Chasing = Color3.fromRGB(129, 140, 248), Circling = Color3.fromRGB(34, 211, 238),
 		Committing = BAD, Flanking = Color3.fromRGB(251, 146, 60), Backstab = Color3.fromRGB(251, 146, 60),
-		Retreating = WARN, Escaping = WARN, Dodging = WARN, Lurking = Color3.fromRGB(192, 132, 252),
-		Hopping = Color3.fromRGB(244, 114, 182), Lunging = Color3.fromRGB(250, 204, 21),
-		Stalking = Color3.fromRGB(148, 163, 184), Backhopping = Color3.fromRGB(56, 189, 248),
-		Baiting = Color3.fromRGB(163, 230, 53), Feinting = Color3.fromRGB(250, 204, 21),
-		Juking = Color3.fromRGB(45, 212, 191),
+		Retreating = WARN, Escaping = WARN, Dodging = WARN, Lurking = Color3.fromRGB(192, 132, 252), Hopping = Color3.fromRGB(244, 114, 182), Lunging = Color3.fromRGB(250, 204, 21), Stalking = Color3.fromRGB(148, 163, 184), Backhopping = Color3.fromRGB(56, 189, 248), Baiting = Color3.fromRGB(163, 230, 53),
+		Feinting = Color3.fromRGB(250, 204, 21),
 	}
-	local AGGRO = { Committing = true, Flanking = true, Backstab = true, Lunging = true }
+	local AGGRO = { Committing = true, Flanking = true, Backstab = true }
 
+	-- state text slides up when the mode changes; the avatar ring takes the mode's colour (and throbs when attacking)
 	function ui.setState(key, text, accent)
 		local lbl = ui.stateLabel
 		lbl.Text = text
-		if ui.miniStatus then ui.miniStatus.Text = text end
 		if ui.stateKey == key then return end
 		ui.stateKey = key
-		lbl.Position = UDim2.fromOffset(80, 42)
+		lbl.Position = UDim2.fromOffset(72, 38)
 		lbl.TextTransparency = 0.8
-		ui.tween(lbl, 0.22, { TextTransparency = 0, Position = UDim2.fromOffset(80, 35) })
-		ui.tween(ui.aring, 0.28, { Color = accent or SUB })
+		ui.tween(lbl, 0.25, { TextTransparency = 0, Position = UDim2.fromOffset(72, 31) })
+		ui.tween(ui.aring, 0.3, { Color = accent or SUB })
 		if ui.ringPulse then ui.ringPulse:Cancel() ui.ringPulse = nil end
 		if AGGRO[key] and CONFIG.AnimateUI ~= false then
-			ui.ringPulse = TweenService:Create(ui.aring, TweenInfo.new(0.45, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { Transparency = 0.85 })
+			ui.ringPulse = TweenService:Create(ui.aring, TweenInfo.new(0.45, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { Transparency = 0.9 })
 			ui.ringPulse:Play()
 		else
-			ui.tween(ui.aring, 0.2, { Transparency = 0.3 })
+			ui.tween(ui.aring, 0.2, { Transparency = 0.4 })
 		end
 	end
 
-	function ui.setHp(frac, col, hpText)
-		if ui.hpText and hpText then ui.hpText.Text = hpText end
+	-- health bar: the fill drops fast, a pale "ghost" bar trails behind it so you can see how big the hit was
+	function ui.setHp(frac, col)
 		if ui.hpFrac == frac then return end
 		local size = UDim2.fromScale(frac, 1)
 		if col then ui.tween(ui.hpFill, 0.25, { BackgroundColor3 = col }) end
@@ -2336,7 +2283,6 @@ do
 		ui.hpFrac = 0
 		ui.hpFill.Size = UDim2.fromScale(0, 1)
 		ui.hpTrail.Size = UDim2.fromScale(0, 1)
-		if ui.hpText then ui.hpText.Text = "-- / --" end
 	end
 
 	function ui.setAvatar(img)
@@ -2347,84 +2293,86 @@ do
 		ui.tween(a, 0.4, { ImageTransparency = 0 })
 	end
 
+	-- a new target: avatar pops in, name slides in, the learned-info text fades up
 	function ui.targetIn(has)
 		if ui.ringPulse then ui.ringPulse:Cancel() ui.ringPulse = nil end
 		ui.stateKey = nil
 		local n = ui.nameLabel
 		n.TextTransparency = 1
-		n.Position = UDim2.fromOffset(has and 88 or 82, 13)
-		ui.tween(n, 0.3, { TextTransparency = 0, Position = UDim2.fromOffset(80, 13) })
+		n.Position = UDim2.fromOffset(has and 82 or 76, 12)
+		ui.tween(n, 0.35, { TextTransparency = 0, Position = UDim2.fromOffset(72, 12) })
 		if has then
-			ui.ascale.Scale = 0.55
-			ui.tween(ui.ascale, 0.45, { Scale = 1 }, Enum.EasingStyle.Back)
+			ui.ascale.Scale = 0.5
+			ui.tween(ui.ascale, 0.5, { Scale = 1 }, Enum.EasingStyle.Back)
 			ui.aring.Transparency = 1
-			ui.tween(ui.aring, 0.35, { Transparency = 0.3 })
+			ui.tween(ui.aring, 0.4, { Transparency = 0.4 })
 			ui.insight.TextTransparency = 1
-			ui.tween(ui.insight, 0.45, { TextTransparency = 0 })
+			ui.tween(ui.insight, 0.5, { TextTransparency = 0 })
 		end
 	end
 
+	-- a number changed: it pops bigger, flashes a colour and settles back
 	function ui.bump(lbl, col)
-		local baseSz = lbl:GetAttribute("baseSize") or 14
-		ui.tween(lbl, 0.1, { TextSize = baseSz + 4, TextColor3 = col })
+		ui.tween(lbl, 0.1, { TextSize = 17, TextColor3 = col })
 		task.delay(0.1, function()
-			if X.alive and lbl.Parent then
-				ui.tween(lbl, 0.38, { TextSize = baseSz, TextColor3 = TEXT }, Enum.EasingStyle.Back)
-			end
+			ui.tween(lbl, 0.4, { TextSize = 12, TextColor3 = TEXT }, Enum.EasingStyle.Back)
 		end)
 	end
 
+	-- "+1" that floats up from a tile and fades
 	function ui.float(lbl, text, col)
 		if CONFIG.AnimateUI == false then return end
 		local f = lbl.Parent
 		local fl = make("TextLabel", {
-			Size = UDim2.fromOffset(f.Size.X.Offset, 16),
-			Position = UDim2.new(f.Position.X.Scale, f.Position.X.Offset, f.Position.Y.Scale, f.Position.Y.Offset - 4),
-			BackgroundTransparency = 1, Text = text, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = col, ZIndex = 12,
+			Size = UDim2.fromOffset(f.Size.X.Offset, 16), Position = UDim2.new(f.Position.X.Scale, f.Position.X.Offset, f.Position.Y.Scale, f.Position.Y.Offset - 4),
+			BackgroundTransparency = 1, Text = text, Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = col, ZIndex = 5,
 		}, f.Parent)
-		ui.tween(fl, 0.85, { Position = fl.Position - UDim2.fromOffset(0, 24), TextTransparency = 1 })
-		task.delay(0.95, function() pcall(function() fl:Destroy() end) end)
+		ui.tween(fl, 0.9, { Position = fl.Position - UDim2.fromOffset(0, 26), TextTransparency = 1 })
+		task.delay(1, function() fl:Destroy() end)
 	end
 
+	-- brief highlight on a debug tile
 	function ui.flash(frame)
-		frame.BackgroundColor3 = PANEL2:Lerp(ACCENT, 0.25)
-		ui.tween(frame, 0.55, { BackgroundColor3 = PANEL })
+		frame.BackgroundColor3 = Color3.fromRGB(62, 66, 92)
+		ui.tween(frame, 0.6, { BackgroundColor3 = PANEL })
 	end
 
+	-- short notice that drops in from the top of the screen and leaves again
 	function ui.toast(text, col)
 		local g = ui.gui
-		if not (g and X.alive) then return end
+		if not g then return end
 		local f = make("Frame", {
-			AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, -48), Size = UDim2.fromOffset(260, 32),
-			BackgroundColor3 = PANEL, BackgroundTransparency = 0.05, BorderSizePixel = 0, ZIndex = 30,
+			AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, -44), Size = UDim2.fromOffset(240, 30),
+			BackgroundColor3 = PANEL, BorderSizePixel = 0, ZIndex = 20,
 		}, g)
 		make("UICorner", { CornerRadius = UDim.new(0, 10) }, f)
-		make("UIStroke", { Color = col or ACCENT, Thickness = 1.2, Transparency = 0.3 }, f)
+		make("UIStroke", { Color = col or ACCENT, Thickness = 1, Transparency = 0.4 }, f)
 		local bar = make("Frame", {
 			Size = UDim2.new(0, 4, 1, -10), Position = UDim2.fromOffset(6, 5), BackgroundColor3 = col or ACCENT,
-			BorderSizePixel = 0, ZIndex = 31,
+			BorderSizePixel = 0, ZIndex = 21,
 		}, f)
 		make("UICorner", { CornerRadius = UDim.new(1, 0) }, bar)
 		make("TextLabel", {
 			Size = UDim2.new(1, -24, 1, 0), Position = UDim2.fromOffset(18, 0), BackgroundTransparency = 1, Text = text,
-			Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = TEXT, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 31,
+			Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = TEXT, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 21,
 		}, f)
-		ui.tween(f, 0.4, { Position = UDim2.new(0.5, 0, 0, 14) }, Enum.EasingStyle.Back)
+		ui.tween(f, 0.45, { Position = UDim2.new(0.5, 0, 0, 14) }, Enum.EasingStyle.Back)
 		task.delay(1.8, function()
-			if not f.Parent then return end
-			ui.tween(f, 0.3, { Position = UDim2.new(0.5, 0, 0, -48) }, Enum.EasingStyle.Quint)
-			task.delay(0.35, function() pcall(function() f:Destroy() end) end)
+			ui.tween(f, 0.35, { Position = UDim2.new(0.5, 0, 0, -44) }, Enum.EasingStyle.Quint)
+			task.delay(0.4, function() f:Destroy() end)
 		end)
 	end
 
+	-- while dragging the card "lifts": thicker border, slightly see-through
 	function ui.dragFx(on)
-		ui.tween(ui.stroke, 0.15, { Thickness = on and 2 or 1.2 })
-		ui.tween(ui.card, 0.15, { BackgroundTransparency = on and 0.14 or 0.05 })
+		ui.tween(ui.stroke, 0.15, { Thickness = on and 2 or 1 })
+		ui.tween(ui.card, 0.15, { BackgroundTransparency = on and 0.14 or 0.04 })
 	end
 end
 
--- TOOLTIPS
+-- TOOLTIPS: hover any label whose text is cut off with "..." to see the full text next to the cursor
 do
+	local TextService = game:GetService("TextService")
 	local tipFrame, tipLabel, tipConn, tipFor
 	local function plain(lbl)
 		local t = lbl.Text
@@ -2432,10 +2380,9 @@ do
 		return t
 	end
 	local function isCut(lbl)
-		if not TextService then return false end
 		local t = plain(lbl)
 		if t == "" then return false end
-		local sc = X.ui.scale and X.ui.scale.Scale or 1
+		local sc = X.ui.scale and X.ui.scale.Scale or 1 -- AbsoluteSize is scaled by the card's UIScale, text metrics aren't
 		return TextService:GetTextSize(t, lbl.TextSize, lbl.Font, Vector2.new(1e5, 1e5)).X > lbl.AbsoluteSize.X / sc + 1
 	end
 	local function hide()
@@ -2444,12 +2391,12 @@ do
 		tipFor = nil
 	end
 	local function build()
-		tipFrame = make("Frame", { BackgroundColor3 = PANEL2, BorderSizePixel = 0, Visible = false, ZIndex = 100 }, X.ui.gui)
-		make("UICorner", { CornerRadius = UDim.new(0, 8) }, tipFrame)
-		make("UIStroke", { Color = ACCENT, Thickness = 1, Transparency = 0.4 }, tipFrame)
+		tipFrame = make("Frame", { BackgroundColor3 = PANEL, BorderSizePixel = 0, Visible = false, ZIndex = 100 }, X.ui.gui)
+		make("UICorner", { CornerRadius = UDim.new(0, 6) }, tipFrame)
+		make("UIStroke", { Color = Color3.fromRGB(60, 64, 84), Thickness = 1 }, tipFrame)
 		tipLabel = make("TextLabel", {
-			Size = UDim2.new(1, -12, 1, -8), Position = UDim2.fromOffset(6, 4), BackgroundTransparency = 1,
-			Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = TEXT, TextWrapped = true,
+			Size = UDim2.new(1, -10, 1, -6), Position = UDim2.fromOffset(5, 3), BackgroundTransparency = 1,
+			Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = TEXT, TextWrapped = true,
 			TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 101,
 		}, tipFrame)
 	end
@@ -2460,23 +2407,22 @@ do
 		tipFrame.Visible = true
 		if tipConn then tipConn:Disconnect() end
 		tipConn = RunService.RenderStepped:Connect(function()
-			if not X.alive then hide() return end
+			-- hide when the label's page/card got hidden or removed
 			local o = lbl
 			while o and o ~= X.ui.gui do
 				if o:IsA("GuiObject") and not o.Visible then hide() return end
 				o = o.Parent
 			end
 			if not o then hide() return end
-			local text = plain(lbl)
+			local text = plain(lbl) -- follow live changes while hovering
 			if text ~= shown then
 				shown = text
-				local size = TextService and TextService:GetTextSize(text, 11, Enum.Font.Gotham, Vector2.new(240, 1000)) or Vector2.new(140, 20)
-				w, h = size.X + 14, size.Y + 10
+				local size = TextService:GetTextSize(text, 12, Enum.Font.Gotham, Vector2.new(220, 1000))
+				w, h = size.X + 12, size.Y + 8
 				tipLabel.Text = text
 				tipFrame.Size = UDim2.fromOffset(w, h)
 			end
-			local inset = GuiService:GetGuiInset()
-			local m = UserInputService:GetMouseLocation() - inset
+			local m = UserInputService:GetMouseLocation() - GuiService:GetGuiInset()
 			local vp = X.ui.gui.AbsoluteSize
 			tipFrame.Position = UDim2.fromOffset(math.max(math.min(m.X + 14, vp.X - w - 4), 4), math.max(math.min(m.Y + 16, vp.Y - h - 4), 4))
 		end)
@@ -2487,383 +2433,286 @@ do
 	end
 end
 
-local function makeTile(parent, label, size, pos, order, valSize)
+-- a small stat tile: tiny label on top, bold value below. Returns the value label.
+local function makeTile(parent, label, size, pos, order)
 	local f = make("Frame", {
 		Size = size, Position = pos or UDim2.new(), BackgroundColor3 = PANEL, BorderSizePixel = 0, LayoutOrder = order or 0,
 	}, parent)
-	make("UICorner", { CornerRadius = UDim.new(0, 9) }, f)
-	local glow = make("UIStroke", { Color = ACCENT, Thickness = 1, Transparency = 0.86 }, f)
-	f.MouseEnter:Connect(function() X.ui.tween(glow, 0.18, { Transparency = 0.3 }) end)
-	f.MouseLeave:Connect(function() X.ui.tween(glow, 0.25, { Transparency = 0.86 }) end)
+	make("UICorner", { CornerRadius = UDim.new(0, 8) }, f)
+	local glow = make("UIStroke", { Color = ACCENT, Thickness = 1, Transparency = 1 }, f)
+	f.MouseEnter:Connect(function() X.ui.tween(glow, 0.2, { Transparency = 0.45 }) end)
+	f.MouseLeave:Connect(function() X.ui.tween(glow, 0.3, { Transparency = 1 }) end)
 	make("TextLabel", {
-		Size = UDim2.new(1, -8, 0, 12), Position = UDim2.fromOffset(4, 4), BackgroundTransparency = 1, Text = label,
-		Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = MUTED, TextTruncate = Enum.TextTruncate.AtEnd,
+		Size = UDim2.new(1, 0, 0, 11), Position = UDim2.fromOffset(0, 3), BackgroundTransparency = 1, Text = label,
+		Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = MUTED,
 	}, f)
-	local sz = valSize or 14
 	local value = make("TextLabel", {
-		Size = UDim2.new(1, -8, 0, 18), Position = UDim2.fromOffset(4, 15), BackgroundTransparency = 1, Text = "-",
-		Font = Enum.Font.GothamBold, TextSize = sz, TextColor3 = TEXT, TextTruncate = Enum.TextTruncate.AtEnd,
+		Size = UDim2.new(1, -6, 0, 15), Position = UDim2.fromOffset(3, 13), BackgroundTransparency = 1, Text = "-",
+		Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = TEXT, TextTruncate = Enum.TextTruncate.AtEnd,
 	}, f)
-	value:SetAttribute("baseSize", sz)
 	X.ui.tip(value)
 	return value
 end
 
 gui = make("ScreenGui", {
-	Name = X.uiTag, ResetOnSpawn = false, DisplayOrder = 50,
+	Name = "SwordBotUI", ResetOnSpawn = false, DisplayOrder = 50,
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-}, nil)
+}, nil) -- parented at the end of the UI build (see below), once everything exists
 X.ui.gui = gui
 
-local CARD_W = 600
 card = make("Frame", {
-	Size = UDim2.fromOffset(CARD_W, 454), Position = UDim2.new(0, 18, 0.5, -220),
-	BackgroundColor3 = BG, BackgroundTransparency = 0.05, BorderSizePixel = 0, ClipsDescendants = true,
+	Size = UDim2.fromOffset(540, 402), Position = UDim2.new(0, 16, 0.5, -160),
+	BackgroundColor3 = BG, BackgroundTransparency = 0.04, BorderSizePixel = 0,
 }, gui)
 make("UICorner", { CornerRadius = UDim.new(0, 16) }, card)
-X.ui.stroke = make("UIStroke", { Color = Color3.fromRGB(48, 64, 96), Thickness = 1.2, Transparency = 0.25 }, card)
-make("UIGradient", { Rotation = 125, Color = ColorSequence.new(BG, BG_END) }, card)
+X.ui.stroke = make("UIStroke", { Color = Color3.fromRGB(70, 78, 130), Thickness = 1, Transparency = 0.2 }, card)
+make("UIGradient", { Rotation = 90, Color = ColorSequence.new(BG, Color3.fromRGB(24, 27, 40)) }, card)
 X.ui.card = card
-X.ui.scale = make("UIScale", { Scale = CONFIG.UIScale or 0.85 }, card)
-
--- Neon top energy beam
+X.ui.scale = make("UIScale", { Scale = CONFIG.UIScale or 1 }, card) -- shrinks the whole card (and everything on it)
 local topLine = make("Frame", {
-	Size = UDim2.new(1, -36, 0, 2), Position = UDim2.fromOffset(18, 0), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, ZIndex = 4,
+	Size = UDim2.new(1, -44, 0, 2), Position = UDim2.fromOffset(22, 0), BackgroundColor3 = ACCENT, BorderSizePixel = 0, ZIndex = 3,
 }, card)
-make("UIGradient", { Color = ColorSequence.new({
-	ColorSequenceKeypoint.new(0, ACCENT),
-	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(16, 230, 160)),
-	ColorSequenceKeypoint.new(1, ACCENT2),
-}) }, topLine)
+make("UIGradient", { Color = ColorSequence.new(ACCENT, Color3.fromRGB(56, 218, 240)) }, topLine)
 make("UICorner", { CornerRadius = UDim.new(1, 0) }, topLine)
+card.MouseEnter:Connect(function() X.ui.tween(X.ui.stroke, 0.2, { Thickness = 1.6 }) end)
+card.MouseLeave:Connect(function() X.ui.tween(X.ui.stroke, 0.3, { Thickness = 1 }) end)
 
--- Header Bar
 do
-	local header = make("Frame", {
-		Size = UDim2.new(1, 0, 0, 46), Position = UDim2.fromOffset(0, 2), BackgroundTransparency = 1, Active = true,
-	}, card)
-
-	-- Geometric diamond emblem
-	local badge = make("Frame", {
-		Size = UDim2.fromOffset(22, 22), Position = UDim2.fromOffset(16, 12), BackgroundColor3 = PANEL2, BorderSizePixel = 0,
-	}, header)
-	make("UICorner", { CornerRadius = UDim.new(0, 6) }, badge)
-	make("UIStroke", { Color = ACCENT, Thickness = 1, Transparency = 0.35 }, badge)
-	make("TextLabel", {
-		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "◆",
-		Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = ACCENT,
-	}, badge)
-
-	local title = make("TextLabel", {
-		Size = UDim2.fromOffset(122, 24), Position = UDim2.fromOffset(45, 11), BackgroundTransparency = 1, Text = "APEX BLADE",
-		Font = Enum.Font.GothamBold, TextSize = 15, TextColor3 = Color3.new(1, 1, 1), TextXAlignment = Enum.TextXAlignment.Left,
-	}, header)
-	make("UIGradient", { Color = ColorSequence.new(Color3.fromRGB(241, 245, 249), ACCENT), Rotation = 0 }, title)
-
-	local keyChip = make("Frame", {
-		Size = UDim2.fromOffset(24, 18), Position = UDim2.fromOffset(152, 14), BackgroundColor3 = PANEL2, BorderSizePixel = 0,
-	}, header)
-	make("UICorner", { CornerRadius = UDim.new(0, 5) }, keyChip)
-	make("UIStroke", { Color = Color3.fromRGB(56, 72, 108), Thickness = 1, Transparency = 0.4 }, keyChip)
-	make("TextLabel", {
-		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = CONFIG.Keybind.Name,
-		Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = SUB,
-	}, keyChip)
-
-	-- Radar status dot + ONLINE/STANDBY label
-	X.ui.ring = make("Frame", {
-		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(192, 23), Size = UDim2.fromOffset(8, 8),
-		BackgroundColor3 = ON, BackgroundTransparency = 1, BorderSizePixel = 0,
-	}, header)
-	make("UICorner", { CornerRadius = UDim.new(1, 0) }, X.ui.ring)
-	X.ui.dot = make("Frame", {
-		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(192, 23), Size = UDim2.fromOffset(8, 8),
-		BackgroundColor3 = OFF, BorderSizePixel = 0,
-	}, header)
-	make("UICorner", { CornerRadius = UDim.new(1, 0) }, X.ui.dot)
-
-	X.ui.statusBadge = make("TextLabel", {
-		Size = UDim2.fromOffset(72, 18), Position = UDim2.fromOffset(204, 14), BackgroundTransparency = 1,
-		Text = "STANDBY", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = MUTED, TextXAlignment = Enum.TextXAlignment.Left,
-	}, header)
-
-	-- Compact live ticker shown when minimized
-	X.ui.miniStatus = make("TextLabel", {
-		Size = UDim2.fromOffset(200, 18), Position = UDim2.fromOffset(278, 14), BackgroundTransparency = 1,
-		Text = "Idle", Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = SUB, TextXAlignment = Enum.TextXAlignment.Right,
-		TextTruncate = Enum.TextTruncate.AtEnd, Visible = false,
-	}, header)
+local header = make("Frame", {
+	Size = UDim2.fromOffset(170, 28), Position = UDim2.fromOffset(14, 12),
+	BackgroundTransparency = 1, Active = true,
+}, card)
+local title = make("TextLabel", {
+	Size = UDim2.fromOffset(90, 28), BackgroundTransparency = 1, Text = "Sword Bot",
+	Font = Enum.Font.GothamBold, TextSize = 16, TextColor3 = TEXT, TextXAlignment = Enum.TextXAlignment.Left,
+}, header)
+make("UIGradient", { Color = ColorSequence.new(Color3.fromRGB(240, 242, 250), Color3.fromRGB(150, 220, 255)), Rotation = 0 }, title)
+local chip = make("Frame", {
+	Size = UDim2.fromOffset(22, 20), Position = UDim2.fromOffset(94, 4), BackgroundColor3 = PANEL, BorderSizePixel = 0,
+}, header)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, chip)
+make("TextLabel", {
+	Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = CONFIG.Keybind.Name,
+	Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = SUB,
+}, chip)
+-- status dot (grey = off, green + radar ping = running)
+X.ui.ring = make("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(132, 14), Size = UDim2.fromOffset(8, 8),
+	BackgroundColor3 = ON, BackgroundTransparency = 1, BorderSizePixel = 0,
+}, header)
+make("UICorner", { CornerRadius = UDim.new(1, 0) }, X.ui.ring)
+X.ui.dot = make("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(132, 14), Size = UDim2.fromOffset(8, 8),
+	BackgroundColor3 = OFF, BorderSizePixel = 0,
+}, header)
+make("UICorner", { CornerRadius = UDim.new(1, 0) }, X.ui.dot)
 end
 
--- Minimize / Expand button
-local minBtn = make("TextButton", {
-	Size = UDim2.fromOffset(26, 24), Position = UDim2.new(1, -94, 0, 12), BackgroundColor3 = PANEL2,
-	Text = "–", Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = SUB, AutoButtonColor = false, BorderSizePixel = 0,
-}, card)
-make("UICorner", { CornerRadius = UDim.new(0, 7) }, minBtn)
-make("UIStroke", { Color = Color3.fromRGB(56, 72, 108), Thickness = 1, Transparency = 0.5 }, minBtn)
-X.ui.pressable(minBtn, Color3.fromRGB(36, 48, 76), PANEL2)
-
 switch = make("TextButton", {
-	Size = UDim2.fromOffset(48, 24), Position = UDim2.new(1, -60, 0, 12),
+	Size = UDim2.fromOffset(46, 26), Position = UDim2.new(1, -60, 0, 13),
 	BackgroundColor3 = OFF, Text = "", AutoButtonColor = false, BorderSizePixel = 0,
 }, card)
 make("UICorner", { CornerRadius = UDim.new(1, 0) }, switch)
-X.ui.switchStroke = make("UIStroke", { Color = ACCENT, Thickness = 1, Transparency = 0.65 }, switch)
+X.ui.switchStroke = make("UIStroke", { Color = ACCENT, Thickness = 1, Transparency = 0.7 }, switch)
 local knob = make("Frame", {
-	Size = UDim2.fromOffset(18, 18), Position = UDim2.fromOffset(3, 3),
+	Size = UDim2.fromOffset(20, 20), Position = UDim2.fromOffset(3, 3),
 	BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0,
 }, switch)
 make("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
 X.ui.pressable(switch)
 
--- Tab Pages
+-- tabs: "Bot" (the usual card), "Debug" (live state + event log) and "Games" (lifetime kills/assists per game)
 mainPage = make("CanvasGroup", {
-	Size = UDim2.fromOffset(CARD_W, 370), Position = UDim2.fromOffset(0, 84), BackgroundTransparency = 1,
+	Size = UDim2.fromOffset(540, 364), Position = UDim2.fromOffset(0, 30), BackgroundTransparency = 1,
 }, card)
 local debugPage = make("CanvasGroup", {
-	Size = UDim2.fromOffset(CARD_W, 396), Position = UDim2.fromOffset(0, 84), BackgroundTransparency = 1, Visible = false, GroupTransparency = 1,
+	Size = UDim2.fromOffset(540, 390), Position = UDim2.fromOffset(0, 30), BackgroundTransparency = 1, Visible = false, GroupTransparency = 1,
 }, card)
 X.ui.gamesPage = make("CanvasGroup", {
-	Size = UDim2.fromOffset(CARD_W, 354), Position = UDim2.fromOffset(0, 84), BackgroundTransparency = 1, Visible = false, GroupTransparency = 1,
-}, card)
-X.ui.configPage = make("CanvasGroup", {
-	Size = UDim2.fromOffset(CARD_W, 370), Position = UDim2.fromOffset(0, 84), BackgroundTransparency = 1, Visible = false, GroupTransparency = 1,
+	Size = UDim2.fromOffset(540, 340), Position = UDim2.fromOffset(0, 30), BackgroundTransparency = 1, Visible = false, GroupTransparency = 1,
 }, card)
 
--- SETTINGS TAB: searchable + category-filtered config editor
+-- CONFIG TAB: every true/false and number setting from CONFIG, editable live. Values are read from CONFIG
+-- when the bot runs, so a change applies immediately (HiddenUI and StartEnabled are only read at load).
+X.ui.configPage = make("CanvasGroup", {
+	Size = UDim2.fromOffset(540, 340), Position = UDim2.fromOffset(0, 30), BackgroundTransparency = 1,
+	Visible = false, GroupTransparency = 1,
+}, card)
 do
 	local page = X.ui.configPage
 	X.configSync = {}
 	local keys = {}
 	for k, v in pairs(CONFIG) do
-		if type(v) == "boolean" or type(v) == "number" then keys[#keys + 1] = k end
+		if type(v) == "boolean" or type(v) == "number" then
+			keys[#keys + 1] = k
+		end
 	end
 	table.sort(keys)
-	local PENDING, dirty = {}, false
+	local PENDING, dirty = {}, false -- edits wait here until Apply
 	for _, k in ipairs(keys) do PENDING[k] = CONFIG[k] end
 	local RESTART_ONLY = { HiddenUI = true, StartEnabled = true }
 
-	local function catOf(k)
-		if k:find("Chat") or k:find("Taunt") then return "Chat" end
-		if k:find("UI") or k:find("Animate") or k:find("Compact") or k:find("Overlay") or k:find("Debug") or k:find("Copy") then return "UI" end
-		if k:find("Hidden") or k:find("Touch") or k:find("Requeue") or k:find("Exec") or k:find("Fps") or k:find("Profile") or k:find("Autosave") or k:find("Save") then return "Stealth" end
-		if k:find("Path") or k:find("Jump") or k:find("Drop") or k:find("Floor") or k:find("Escape") or k:find("Ledge") or k:find("Shortcut") or k:find("Route") or k:find("Agent") or k:find("Waypoint") or k:find("Walk") or k:find("Crack") or k:find("Ghost") or k:find("Blinker") or k:find("Unstable") or k:find("Fake") or k:find("Body") or k:find("Footprint") or k:find("SkipThin") or k:find("Casual") or k:find("Wander") or k:find("Fling") or k:find("Unreachable") or k:find("Chase") or k:find("Pf") then return "Nav" end
-		return "Combat"
-	end
-
-	-- Search bar + category pills
-	local searchBox = make("TextBox", {
-		Size = UDim2.fromOffset(210, 26), Position = UDim2.fromOffset(16, 4), BackgroundColor3 = PANEL,
-		PlaceholderText = "Search settings...", PlaceholderColor3 = MUTED, Text = "", TextColor3 = TEXT,
-		Font = Enum.Font.Gotham, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false, BorderSizePixel = 0,
-	}, page)
-	make("UICorner", { CornerRadius = UDim.new(0, 7) }, searchBox)
-	make("UIStroke", { Color = Color3.fromRGB(48, 64, 96), Thickness = 1, Transparency = 0.4 }, searchBox)
-	make("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 8) }, searchBox)
-
-	local CATS = { "All", "Combat", "Nav", "Stealth", "UI", "Chat" }
-	local activeCat, catBtns = "All", {}
-	local catBar = make("Frame", {
-		Size = UDim2.fromOffset(352, 26), Position = UDim2.fromOffset(232, 4), BackgroundTransparency = 1,
-	}, page)
-	make("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, catBar)
-
 	local scroll = make("ScrollingFrame", {
-		Size = UDim2.fromOffset(568, 256), Position = UDim2.fromOffset(16, 38), BackgroundTransparency = 1,
-		BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = ACCENT, CanvasSize = UDim2.new(0, 0, 0, 0),
+		Size = UDim2.fromOffset(512, 224), Position = UDim2.fromOffset(14, 46), BackgroundTransparency = 1,
+		BorderSizePixel = 0, ScrollBarThickness = 3, CanvasSize = UDim2.new(0, 0, 0, 0),
 		AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y,
 	}, page)
 	make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, scroll)
 
-	local rowFrames = {}
 	local order = 0
-	for _, k in ipairs(keys) do
+	local function row(key)
 		order += 1
-		local cat = catOf(k)
 		local f = make("Frame", {
-			Size = UDim2.new(1, -6, 0, 28), BackgroundColor3 = PANEL, BorderSizePixel = 0, LayoutOrder = order,
+			Size = UDim2.new(1, -6, 0, 24), BackgroundColor3 = PANEL, BorderSizePixel = 0, LayoutOrder = order,
 		}, scroll)
-		make("UICorner", { CornerRadius = UDim.new(0, 7) }, f)
-		make("UIStroke", { Color = Color3.fromRGB(40, 52, 78), Thickness = 1, Transparency = 0.65 }, f)
+		make("UICorner", { CornerRadius = UDim.new(0, 6) }, f)
 		make("TextLabel", {
-			Size = UDim2.fromOffset(54, 16), Position = UDim2.fromOffset(8, 6), BackgroundColor3 = PANEL2,
-			Text = cat:upper(), Font = Enum.Font.GothamBold, TextSize = 8, TextColor3 = ACCENT, BorderSizePixel = 0,
-		}, f)
-		make("UICorner", { CornerRadius = UDim.new(0, 4) }, f:FindFirstChildOfClass("TextLabel"))
-		make("TextLabel", {
-			Size = UDim2.new(1, -154, 1, 0), Position = UDim2.fromOffset(68, 0), BackgroundTransparency = 1,
-			Text = k .. (RESTART_ONLY[k] and "  (next run)" or ""), Font = Enum.Font.Gotham, TextSize = 11,
+			Size = UDim2.new(1, -96, 1, 0), Position = UDim2.fromOffset(8, 0), BackgroundTransparency = 1,
+			Text = key .. (RESTART_ONLY[key] and "  (next run)" or ""), Font = Enum.Font.Gotham, TextSize = 11,
 			TextColor3 = TEXT, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
 		}, f)
 
-		if type(CONFIG[k]) == "boolean" then
+		if type(CONFIG[key]) == "boolean" then
 			local b = make("TextButton", {
-				Size = UDim2.fromOffset(44, 18), Position = UDim2.new(1, -52, 0, 5), BackgroundColor3 = CONFIG[k] and ON or OFF,
+				Size = UDim2.fromOffset(44, 18), Position = UDim2.new(1, -52, 0, 3), BackgroundColor3 = CONFIG[key] and ON or OFF,
 				Text = "", AutoButtonColor = false, BorderSizePixel = 0,
 			}, f)
 			make("UICorner", { CornerRadius = UDim.new(1, 0) }, b)
-			local kb = make("Frame", {
-				Size = UDim2.fromOffset(14, 14), Position = CONFIG[k] and UDim2.fromOffset(27, 2) or UDim2.fromOffset(3, 2),
+			local knob = make("Frame", {
+				Size = UDim2.fromOffset(14, 14), Position = CONFIG[key] and UDim2.fromOffset(27, 2) or UDim2.fromOffset(3, 2),
 				BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0,
 			}, b)
-			make("UICorner", { CornerRadius = UDim.new(1, 0) }, kb)
+			make("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
 			local function show(animate)
-				local on = PENDING[k] == true
+				local on = PENDING[key] == true
 				local pos = on and UDim2.fromOffset(27, 2) or UDim2.fromOffset(3, 2)
 				if animate then
 					X.ui.tween(b, 0.2, { BackgroundColor3 = on and ON or OFF })
-					X.ui.tween(kb, 0.25, { Position = pos }, Enum.EasingStyle.Back)
+					X.ui.tween(knob, 0.25, { Position = pos }, Enum.EasingStyle.Back)
 				else
-					b.BackgroundColor3, kb.Position = on and ON or OFF, pos
+					b.BackgroundColor3, knob.Position = on and ON or OFF, pos
 				end
 			end
-			b.Activated:Connect(function() PENDING[k] = not PENDING[k] dirty = true show(true) end)
-			X.configSync[k] = function() show(false) end
+			b.Activated:Connect(function()
+				PENDING[key] = not PENDING[key]
+				dirty = true
+				show(true)
+			end)
+			X.configSync[key] = function() show(false) end
 		else
 			local box = make("TextBox", {
-				Size = UDim2.fromOffset(68, 20), Position = UDim2.new(1, -76, 0, 4),
-				BackgroundColor3 = PANEL2, TextColor3 = TEXT, Font = Enum.Font.GothamBold,
-				TextSize = 11, Text = tostring(PENDING[k]), ClearTextOnFocus = false, BorderSizePixel = 0,
+				Size = UDim2.fromOffset(64, 18), Position = UDim2.new(1, -72, 0, 3),
+				BackgroundColor3 = Color3.fromRGB(44, 47, 62), TextColor3 = TEXT, Font = Enum.Font.GothamBold,
+				TextSize = 11, Text = tostring(PENDING[key]), ClearTextOnFocus = false, BorderSizePixel = 0,
 			}, f)
-			make("UICorner", { CornerRadius = UDim.new(0, 6) }, box)
-			make("UIStroke", { Color = Color3.fromRGB(56, 72, 108), Thickness = 1, Transparency = 0.5 }, box)
+			make("UICorner", { CornerRadius = UDim.new(0, 5) }, box)
 			box.FocusLost:Connect(function()
 				local n = tonumber(box.Text)
 				if n and n == n and math.abs(n) < math.huge then
-					if PENDING[k] ~= n then dirty = true end
-					PENDING[k] = n
+					if PENDING[key] ~= n then dirty = true end
+					PENDING[key] = n
 				end
-				box.Text = tostring(PENDING[k])
+				box.Text = tostring(PENDING[key]) -- bad input snaps back to the staged value
 			end)
-			X.configSync[k] = function() box.Text = tostring(PENDING[k]) end
-		end
-		rowFrames[#rowFrames + 1] = { key = k, lower = k:lower(), cat = cat, frame = f }
-	end
-
-	local function applyFilter()
-		local q = searchBox.Text:lower():gsub("^%s+", ""):gsub("%s+$", "")
-		for _, item in ipairs(rowFrames) do
-			local matchCat = activeCat == "All" or item.cat == activeCat
-			local matchQ = q == "" or item.lower:find(q, 1, true) ~= nil
-			item.frame.Visible = matchCat and matchQ
+			X.configSync[key] = function() box.Text = tostring(PENDING[key]) end
 		end
 	end
-	searchBox:GetPropertyChangedSignal("Text"):Connect(applyFilter)
-
-	for i, c in ipairs(CATS) do
-		local btn = make("TextButton", {
-			Size = UDim2.fromOffset(54, 26), BackgroundColor3 = c == activeCat and ACCENT or PANEL, BorderSizePixel = 0,
-			AutoButtonColor = false, Text = c, Font = Enum.Font.GothamBold, TextSize = 10,
-			TextColor3 = c == activeCat and BG or SUB, LayoutOrder = i,
-		}, catBar)
-		make("UICorner", { CornerRadius = UDim.new(0, 7) }, btn)
-		catBtns[c] = btn
-		btn.Activated:Connect(function()
-			activeCat = c
-			for name, b2 in pairs(catBtns) do
-				X.ui.tween(b2, 0.15, { BackgroundColor3 = name == activeCat and ACCENT or PANEL, TextColor3 = name == activeCat and BG or SUB })
-			end
-			applyFilter()
-		end)
+	-- a header row whenever the name's first word changes (ChatCooldown, ChatMessages... sit under "Chat")
+	local function header(text)
+		order += 1
+		make("TextLabel", {
+			Size = UDim2.new(1, -6, 0, 16), BackgroundTransparency = 1, LayoutOrder = order,
+			Text = string.upper(text), Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = ACCENT,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, scroll)
 	end
+	local lastGroup
+	for _, k in ipairs(keys) do
+		local g = string.match(k, "^%u%l+") or k
+		if g ~= lastGroup then
+			lastGroup = g
+			header(g)
+		end
+		row(k)
+	end
+
+	order += 1
+	local reset = make("TextButton", {
+		Size = UDim2.new(1, -6, 0, 26), BackgroundColor3 = OFF, BorderSizePixel = 0, AutoButtonColor = false,
+		Text = "Reset all to defaults", Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = TEXT, LayoutOrder = order,
+	}, scroll)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, reset)
+	X.ui.pressable(reset)
 
 	local apply = make("TextButton", {
-		Size = UDim2.fromOffset(416, 30), Position = UDim2.fromOffset(16, 304), BackgroundColor3 = ON, BorderSizePixel = 0,
-		AutoButtonColor = false, Text = "Apply & Save Settings", Font = Enum.Font.GothamBold, TextSize = 12,
-		TextColor3 = BG,
+		Size = UDim2.fromOffset(512, 28), Position = UDim2.fromOffset(14, 280), BackgroundColor3 = ON, BorderSizePixel = 0,
+		AutoButtonColor = false, Text = "Apply changes", Font = Enum.Font.GothamBold, TextSize = 13,
+		TextColor3 = Color3.fromRGB(16, 18, 24),
 	}, page)
-	make("UICorner", { CornerRadius = UDim.new(0, 8) }, apply)
+	make("UICorner", { CornerRadius = UDim.new(0, 7) }, apply)
 	X.ui.pressable(apply)
-
-	local reset = make("TextButton", {
-		Size = UDim2.fromOffset(142, 30), Position = UDim2.fromOffset(442, 304), BackgroundColor3 = PANEL2, BorderSizePixel = 0,
-		AutoButtonColor = false, Text = "Reset Defaults", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = TEXT,
-	}, page)
-	make("UICorner", { CornerRadius = UDim.new(0, 8) }, reset)
-	make("UIStroke", { Color = Color3.fromRGB(56, 72, 108), Thickness = 1, Transparency = 0.5 }, reset)
-	X.ui.pressable(reset)
 
 	local function setDirty(on)
 		dirty = on
-		apply.Text = on and "Apply & Save  (unsaved changes)" or "Apply & Save Settings"
+		apply.Text = on and "Apply changes  (not applied yet)" or "Apply changes"
 	end
+	local function syncAll()
+		for _, sync in pairs(X.configSync) do sync() end
+	end
+
 	reset.Activated:Connect(function()
 		for k, v in pairs(X.configDefaults) do
 			if PENDING[k] ~= nil then PENDING[k] = v end
 		end
-		for _, sync in pairs(X.configSync) do sync() end
+		syncAll()
 		setDirty(true)
 	end)
+
 	apply.Activated:Connect(function()
 		for k, v in pairs(PENDING) do CONFIG[k] = v end
-		local snapshot = { _v = 3 }
+		local snapshot = { _v = 2 }
 		for _, k in ipairs(keys) do snapshot[k] = CONFIG[k] end
 		local saved = X.saveConfig(snapshot)
 		setDirty(false)
-		apply.Text = saved and "Applied & Saved!" or "Applied (session only)"
-		task.delay(2, function() if X.alive and not dirty then apply.Text = "Apply & Save Settings" end end)
+		apply.Text = saved and "Applied and saved" or (X.saveSupported and "Applied (save failed)" or "Applied (this executor can't save files)")
+		task.delay(2, function() if not dirty then apply.Text = "Apply changes" end end)
 	end)
 
 	make("TextLabel", {
-		Size = UDim2.fromOffset(568, 16), Position = UDim2.fromOffset(16, 342), BackgroundTransparency = 1,
-		Text = "Settings apply live to combat & navigation. Saved to " .. CONFIG.ProfileFolder .. "/config.json.",
-		Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = MUTED, TextXAlignment = Enum.TextXAlignment.Left,
+		Size = UDim2.fromOffset(512, 30), Position = UDim2.fromOffset(14, 318), BackgroundTransparency = 1,
+		Text = "Edit values, then press Apply changes. Saved to SwordBot_config.json when the executor allows files.",
+		Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = SUB, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
 	}, page)
 end
 
 local debugOpen, setTab = false, nil
 do
 	local tabs = make("Frame", {
-		Size = UDim2.fromOffset(568, 28), Position = UDim2.fromOffset(16, 50),
+		Size = UDim2.fromOffset(508, 26), Position = UDim2.fromOffset(14, 46),
 		BackgroundColor3 = PANEL, BorderSizePixel = 0,
 	}, card)
-	make("UICorner", { CornerRadius = UDim.new(0, 9) }, tabs)
-	make("UIStroke", { Color = Color3.fromRGB(42, 54, 82), Thickness = 1, Transparency = 0.5 }, tabs)
-	X.ui.tabsBar = tabs
-
+	make("UICorner", { CornerRadius = UDim.new(0, 8) }, tabs)
+	local TAB_ON = Color3.fromRGB(44, 47, 62)
+	-- the highlight pill slides between the tabs
 	local pill = make("Frame", {
-		Size = UDim2.fromOffset(138, 22), Position = UDim2.fromOffset(3, 3), BackgroundColor3 = PANEL2, BorderSizePixel = 0,
+		Size = UDim2.fromOffset(120, 20), Position = UDim2.fromOffset(3, 3), BackgroundColor3 = TAB_ON, BorderSizePixel = 0,
 	}, tabs)
-	make("UICorner", { CornerRadius = UDim.new(0, 7) }, pill)
-	make("UIStroke", { Color = ACCENT, Thickness = 1, Transparency = 0.45 }, pill)
-
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, pill)
 	local function makeTab(text, x)
 		return make("TextButton", {
-			Size = UDim2.fromOffset(138, 22), Position = UDim2.fromOffset(x, 3),
+			Size = UDim2.fromOffset(120, 20), Position = UDim2.fromOffset(x, 3),
 			BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
-			Text = text, Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = SUB, ZIndex = 2,
+			Text = text, Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = SUB,
 		}, tabs)
 	end
 	local ORDER = { "bot", "debug", "games", "config" }
 	local TABS = {
-		bot = { page = mainPage, x = 3, h = 454, btn = makeTab("COMBAT", 3) },
-		debug = { page = debugPage, x = 144, h = 472, btn = makeTab("TELEMETRY", 144) },
-		games = { page = X.ui.gamesPage, x = 285, h = 438, btn = makeTab("HISTORY", 285) },
-		config = { page = X.ui.configPage, x = 426, h = 454, btn = makeTab("SETTINGS", 426) },
+		bot = { page = mainPage, x = 3, h = 402, btn = makeTab("Bot", 3) },
+		debug = { page = debugPage, x = 126, h = 420, btn = makeTab("Debug", 126) },
+		games = { page = X.ui.gamesPage, x = 249, h = 372, btn = makeTab("Games", 249) },
+		config = { page = X.ui.configPage, x = 372, h = 372, btn = makeTab("Config", 372) },
 	}
 	local token, current = 0, "bot"
-	local function applyCompact(instant)
-		local c = X.ui.compact
-		local h = c and 48 or TABS[current].h
-		minBtn.Text = c and "+" or "–"
-		tabs.Visible = not c
-		if X.ui.miniStatus then X.ui.miniStatus.Visible = c end
-		for _, def in pairs(TABS) do
-			if c then def.page.Visible = false else def.page.Visible = (def == TABS[current]) end
-		end
-		if instant then
-			card.Size = UDim2.fromOffset(CARD_W, h)
-		else
-			X.ui.tween(card, 0.28, { Size = UDim2.fromOffset(CARD_W, h) }, Enum.EasingStyle.Quint)
-		end
-	end
-	minBtn.Activated:Connect(function()
-		X.ui.compact = not X.ui.compact
-		CONFIG.CompactHUD = X.ui.compact
-		applyCompact(false)
-	end)
-
 	setTab = function(name, instant)
 		local ui = X.ui
 		local prev = current
@@ -2873,40 +2722,35 @@ do
 		token += 1
 		local my = token
 		local t = TABS[name]
-		local size = UDim2.fromOffset(CARD_W, ui.compact and 48 or t.h)
+		local size = UDim2.fromOffset(540, t.h)
 		local pillPos = UDim2.fromOffset(t.x, 3)
 		if instant then
 			card.Size, pill.Position = size, pillPos
 			for key, def in pairs(TABS) do
-				local on = (key == name) and not ui.compact
+				local on = key == name
 				def.page.Visible = on
 				def.page.GroupTransparency = on and 0 or 1
-				def.btn.TextColor3 = key == name and TEXT or SUB
+				def.btn.TextColor3 = on and TEXT or SUB
 			end
-			t.page.Position = UDim2.fromOffset(0, 84)
-			applyCompact(true)
+			t.page.Position = UDim2.fromOffset(0, 30)
 			return
 		end
-		if ui.compact then
-			ui.compact = false
-			CONFIG.CompactHUD = false
-			applyCompact(false)
-		end
-		ui.tween(card, 0.28, { Size = size }, Enum.EasingStyle.Quint)
-		ui.tween(pill, 0.28, { Position = pillPos }, Enum.EasingStyle.Back)
-		local from = (table.find(ORDER, name) > table.find(ORDER, prev)) and 16 or -16
+		ui.tween(card, 0.3, { Size = size }, Enum.EasingStyle.Quint)
+		ui.tween(pill, 0.3, { Position = pillPos }, Enum.EasingStyle.Back)
+		-- old page fades out; the new one slides in from the side its tab is on
+		local from = (table.find(ORDER, name) > table.find(ORDER, prev)) and 14 or -14
 		for key, def in pairs(TABS) do
 			ui.tween(def.btn, 0.2, { TextColor3 = key == name and TEXT or SUB })
 			if key ~= name and def.page.Visible then
 				local pg = def.page
-				ui.tween(pg, 0.14, { GroupTransparency = 1 })
-				task.delay(0.15, function() if token == my then pg.Visible = false end end)
+				ui.tween(pg, 0.15, { GroupTransparency = 1 })
+				task.delay(0.16, function() if token == my then pg.Visible = false end end)
 			end
 		end
 		t.page.Visible = true
 		t.page.GroupTransparency = 1
-		t.page.Position = UDim2.fromOffset(from, 84)
-		ui.tween(t.page, 0.28, { GroupTransparency = 0, Position = UDim2.fromOffset(0, 84) }, Enum.EasingStyle.Quint, nil, 0.06)
+		t.page.Position = UDim2.fromOffset(from, 30)
+		ui.tween(t.page, 0.3, { GroupTransparency = 0, Position = UDim2.fromOffset(0, 30) }, Enum.EasingStyle.Quint, nil, 0.08)
 		if name == "games" and ui.gamesIn then ui.gamesIn() end
 	end
 	for _, name in ipairs(ORDER) do
@@ -2918,47 +2762,37 @@ do
 end
 
 local avatar, nameLabel, stateLabel, hpFill
--- Hero Target Card + Tactical KPIs + AI Scouting Feed
+-- hero card: avatar, name, state and health of the current target
 do
 local panel = make("Frame", {
-	Size = UDim2.fromOffset(276, 92), Position = UDim2.fromOffset(16, 4),
+	Size = UDim2.fromOffset(236, 74), Position = UDim2.fromOffset(14, 46),
 	BackgroundColor3 = PANEL, BorderSizePixel = 0,
 }, mainPage)
 make("UICorner", { CornerRadius = UDim.new(0, 12) }, panel)
-make("UIStroke", { Color = ACCENT, Thickness = 1, Transparency = 0.78 }, panel)
+make("UIStroke", { Color = ACCENT, Thickness = 1, Transparency = 0.85 }, panel)
 
 avatar = make("ImageLabel", {
-	AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(56, 56), Position = UDim2.fromOffset(40, 46),
-	BackgroundColor3 = PANEL2, BorderSizePixel = 0, Image = "",
+	AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(52, 52), Position = UDim2.fromOffset(36, 37),
+	BackgroundColor3 = Color3.fromRGB(44, 47, 62), BorderSizePixel = 0, Image = "",
 }, panel)
 make("UICorner", { CornerRadius = UDim.new(1, 0) }, avatar)
 X.ui.avatar = avatar
 X.ui.ascale = make("UIScale", { Scale = 1 }, avatar)
-X.ui.aring = make("UIStroke", { Color = SUB, Thickness = 2.2, Transparency = 0.3 }, avatar)
+X.ui.aring = make("UIStroke", { Color = SUB, Thickness = 2, Transparency = 0.4 }, avatar) -- mode-coloured ring
 
 nameLabel = make("TextLabel", {
-	Size = UDim2.fromOffset(122, 18), Position = UDim2.fromOffset(80, 13), BackgroundTransparency = 1,
+	Size = UDim2.fromOffset(158, 18), Position = UDim2.fromOffset(72, 12), BackgroundTransparency = 1,
 	Text = "No target", Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = TEXT,
 	TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
 }, panel)
-
-local swordBadge = make("TextLabel", {
-	Size = UDim2.fromOffset(60, 16), Position = UDim2.fromOffset(206, 13), BackgroundColor3 = PANEL2,
-	Text = "IDLE", Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = MUTED, BorderSizePixel = 0,
-}, panel)
-make("UICorner", { CornerRadius = UDim.new(0, 5) }, swordBadge)
-make("UIStroke", { Color = Color3.fromRGB(56, 72, 108), Thickness = 1, Transparency = 0.5 }, swordBadge)
-X.ui.swordBadge = swordBadge
-
 stateLabel = make("TextLabel", {
-	Size = UDim2.fromOffset(186, 16), Position = UDim2.fromOffset(80, 35), BackgroundTransparency = 1,
-	Text = "Standby", Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = SUB,
-	TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+	Size = UDim2.fromOffset(158, 16), Position = UDim2.fromOffset(72, 31), BackgroundTransparency = 1,
+	Text = "Off", Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = SUB,
+	TextXAlignment = Enum.TextXAlignment.Left,
 }, panel)
-
 local hpTrack = make("Frame", {
-	Size = UDim2.fromOffset(132, 7), Position = UDim2.fromOffset(80, 64),
-	BackgroundColor3 = PANEL2, BorderSizePixel = 0,
+	Size = UDim2.fromOffset(158, 6), Position = UDim2.fromOffset(72, 56),
+	BackgroundColor3 = Color3.fromRGB(48, 51, 68), BorderSizePixel = 0,
 }, panel)
 make("UICorner", { CornerRadius = UDim.new(1, 0) }, hpTrack)
 X.ui.hpTrail = make("Frame", {
@@ -2969,62 +2803,44 @@ hpFill = make("Frame", {
 	Size = UDim2.fromScale(0, 1), BackgroundColor3 = ON, BorderSizePixel = 0,
 }, hpTrack)
 make("UICorner", { CornerRadius = UDim.new(1, 0) }, hpFill)
-X.ui.hpText = make("TextLabel", {
-	Size = UDim2.fromOffset(50, 14), Position = UDim2.fromOffset(216, 60), BackgroundTransparency = 1,
-	Text = "-- / --", Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = SUB, TextXAlignment = Enum.TextXAlignment.Right,
-}, panel)
-
 X.ui.nameLabel, X.ui.stateLabel, X.ui.hpFill = nameLabel, stateLabel, hpFill
 X.ui.tip(nameLabel)
 X.ui.tip(stateLabel)
 end
 
--- KPI Grid (3 columns x 4 rows + 2 wide career tiles)
-local TW, TH = 88, 38
-local COL = { 16, 110, 204 }
-local ROW = { 104, 148, 192, 236 }
+-- stat grid: three columns of tiles, five rows (same tiles as before, regrouped)
+local TW, TH = 74, 34
+local COL = { 14, 95, 176 }
+local ROW = { 128, 168, 208, 248 }
+-- row 1: KOs / deaths / K-D ratio
 local statKO = makeTile(mainPage, "ALL KOS", UDim2.fromOffset(TW, TH), UDim2.fromOffset(COL[1], ROW[1]))
 local statDeaths = makeTile(mainPage, "DEATHS", UDim2.fromOffset(TW, TH), UDim2.fromOffset(COL[2], ROW[1]))
-local statKD = makeTile(mainPage, "K/D RATIO", UDim2.fromOffset(TW, TH), UDim2.fromOffset(COL[3], ROW[1]))
+local statKD = makeTile(mainPage, "K/D", UDim2.fromOffset(TW, TH), UDim2.fromOffset(COL[3], ROW[1]))
+-- row 2: current/best kill streak, KOs per minute, time running
 X.ui.tStreak = makeTile(mainPage, "STREAK / BEST", UDim2.fromOffset(TW, TH), UDim2.fromOffset(COL[1], ROW[2]))
 X.ui.tRate = makeTile(mainPage, "KILLS / MIN", UDim2.fromOffset(TW, TH), UDim2.fromOffset(COL[2], ROW[2]))
 X.ui.tUp = makeTile(mainPage, "UPTIME", UDim2.fromOffset(TW, TH), UDim2.fromOffset(COL[3], ROW[2]))
+-- row 3: REAL kills (you dealt the last blow) vs assists (someone else finished them)
 X.ui.tKills = makeTile(mainPage, "SRV KILLS", UDim2.fromOffset(TW, TH), UDim2.fromOffset(COL[1], ROW[3]))
 X.ui.tAssists = makeTile(mainPage, "SRV ASSISTS", UDim2.fromOffset(TW, TH), UDim2.fromOffset(COL[2], ROW[3]))
 X.ui.tShare = makeTile(mainPage, "KILL SHARE", UDim2.fromOffset(TW, TH), UDim2.fromOffset(COL[3], ROW[3]))
+-- row 4: lifetime totals for THIS GAME + how many games are tracked
 X.ui.tGameKills = makeTile(mainPage, "GAME KILLS", UDim2.fromOffset(TW, TH), UDim2.fromOffset(COL[1], ROW[4]))
 X.ui.tGameAssists = makeTile(mainPage, "GAME ASSISTS", UDim2.fromOffset(TW, TH), UDim2.fromOffset(COL[2], ROW[4]))
 X.ui.tGames = makeTile(mainPage, "GAMES", UDim2.fromOffset(TW, TH), UDim2.fromOffset(COL[3], ROW[4]))
-X.ui.tAllK = makeTile(mainPage, "ALL-TIME KILLS", UDim2.fromOffset(135, 42), UDim2.fromOffset(16, 282), nil, 15)
-X.ui.tAllA = makeTile(mainPage, "ALL-TIME ASSISTS", UDim2.fromOffset(135, 42), UDim2.fromOffset(157, 282), nil, 15)
+-- row 5: ALL-TIME kills and assists across every game (two wide tiles)
+X.ui.tAllK = makeTile(mainPage, "ALL-TIME KILLS", UDim2.fromOffset(116, TH), UDim2.fromOffset(14, 288))
+X.ui.tAllA = makeTile(mainPage, "ALL-TIME ASSISTS", UDim2.fromOffset(116, TH), UDim2.fromOffset(134, 288))
 
--- AI Tactical Feed Header + Insights Panel
-do
-	local feedHdr = make("Frame", {
-		Size = UDim2.fromOffset(280, 28), Position = UDim2.fromOffset(304, 4), BackgroundColor3 = PANEL, BorderSizePixel = 0,
-	}, mainPage)
-	make("UICorner", { CornerRadius = UDim.new(0, 8) }, feedHdr)
-	make("UIStroke", { Color = Color3.fromRGB(48, 64, 96), Thickness = 1, Transparency = 0.45 }, feedHdr)
-	make("TextLabel", {
-		Size = UDim2.fromOffset(120, 28), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1,
-		Text = "TACTICAL INTEL", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = ACCENT, TextXAlignment = Enum.TextXAlignment.Left,
-	}, feedHdr)
-	X.ui.planChip = make("TextLabel", {
-		Size = UDim2.fromOffset(136, 18), Position = UDim2.fromOffset(136, 5), BackgroundColor3 = PANEL2,
-		Text = "PLAN: PATIENT", Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = TEXT, BorderSizePixel = 0,
-	}, feedHdr)
-	make("UICorner", { CornerRadius = UDim.new(0, 5) }, X.ui.planChip)
-end
-
+-- learned info about the current player (scrolls when long)
 local insightBox = make("ScrollingFrame", {
-	Size = UDim2.fromOffset(280, 288), Position = UDim2.fromOffset(304, 36), BackgroundColor3 = PANEL, BorderSizePixel = 0,
-	ScrollBarThickness = 3, ScrollBarImageColor3 = ACCENT, CanvasSize = UDim2.new(),
+	Size = UDim2.fromOffset(236, 290), Position = UDim2.fromOffset(290, 46), BackgroundColor3 = PANEL, BorderSizePixel = 0,
+	ScrollBarThickness = 3, ScrollBarImageColor3 = SUB, CanvasSize = UDim2.new(),
 	AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y,
 }, mainPage)
 make("UICorner", { CornerRadius = UDim.new(0, 12) }, insightBox)
-make("UIStroke", { Color = Color3.fromRGB(48, 64, 96), Thickness = 1, Transparency = 0.5 }, insightBox)
 make("UIPadding", {
-	PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10),
+	PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10),
 }, insightBox)
 local insight = make("TextLabel", {
 	Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
@@ -3033,42 +2849,36 @@ local insight = make("TextLabel", {
 }, insightBox)
 X.ui.insight = insight
 make("TextLabel", {
-	Name = "DragHint", Size = UDim2.fromOffset(568, 16), Position = UDim2.fromOffset(16, 336), BackgroundTransparency = 1,
-	Text = "Drag header or card to move  •  " .. CONFIG.Keybind.Name .. " toggle  •  – compact HUD", Font = Enum.Font.Gotham, TextSize = 10,
+	Name = "DragHint", Size = UDim2.fromOffset(236, 14), Position = UDim2.fromOffset(290, 344), BackgroundTransparency = 1,
+	Text = "Drag anywhere to move  |  " .. CONFIG.Keybind.Name .. " = on/off", Font = Enum.Font.Gotham, TextSize = 10,
 	TextColor3 = MUTED, TextWrapped = false, TextXAlignment = Enum.TextXAlignment.Center,
 }, mainPage)
 X.ui.dragHint = mainPage:FindFirstChild("DragHint")
 
 ----------------------------------------------------------------------
--- HISTORY TAB: lifetime kills / assists per game
+-- GAMES TAB: lifetime kills / assists for every game the bot has played (saved in SwordBot/games.json)
 ----------------------------------------------------------------------
 do
 	local ui = X.ui
-	local gKills = makeTile(X.ui.gamesPage, "TOTAL KILLS", UDim2.fromOffset(88, 42), UDim2.fromOffset(16, 4), nil, 15)
-	local gAssists = makeTile(X.ui.gamesPage, "TOTAL ASSISTS", UDim2.fromOffset(88, 42), UDim2.fromOffset(110, 4), nil, 15)
-	local gCount = makeTile(X.ui.gamesPage, "TRACKED GAMES", UDim2.fromOffset(88, 42), UDim2.fromOffset(204, 4), nil, 15)
-
-	local infoCard = make("Frame", {
-		Size = UDim2.fromOffset(276, 68), Position = UDim2.fromOffset(16, 54), BackgroundColor3 = PANEL, BorderSizePixel = 0,
-	}, X.ui.gamesPage)
-	make("UICorner", { CornerRadius = UDim.new(0, 10) }, infoCard)
-	make("UIStroke", { Color = Color3.fromRGB(48, 64, 96), Thickness = 1, Transparency = 0.5 }, infoCard)
-	make("TextLabel", {
-		Size = UDim2.new(1, -20, 1, -12), Position = UDim2.fromOffset(10, 6), BackgroundTransparency = 1, TextWrapped = true,
-		Text = "Career Totals\nKills, assists, and server visits are merged across all servers and saved per universe in " .. CONFIG.ProfileFolder .. "/games.json.",
-		Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = SUB, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
-	}, infoCard)
-
+	local gKills = makeTile(X.ui.gamesPage, "TOTAL KILLS", UDim2.fromOffset(74, 34), UDim2.fromOffset(14, 46))
+	local gAssists = makeTile(X.ui.gamesPage, "TOTAL ASSISTS", UDim2.fromOffset(74, 34), UDim2.fromOffset(95, 46))
+	local gCount = makeTile(X.ui.gamesPage, "GAMES", UDim2.fromOffset(74, 34), UDim2.fromOffset(176, 46))
 	local list = make("ScrollingFrame", {
-		Size = UDim2.fromOffset(280, 324), Position = UDim2.fromOffset(304, 4), BackgroundTransparency = 1, BorderSizePixel = 0,
-		ScrollBarThickness = 3, ScrollBarImageColor3 = ACCENT, CanvasSize = UDim2.new(),
+		Size = UDim2.fromOffset(236, 290), Position = UDim2.fromOffset(290, 46), BackgroundTransparency = 1, BorderSizePixel = 0,
+		ScrollBarThickness = 3, ScrollBarImageColor3 = SUB, CanvasSize = UDim2.new(),
 		AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y,
 	}, X.ui.gamesPage)
-	make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 5) }, list)
+	make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4) }, list)
 	make("UIPadding", { PaddingRight = UDim.new(0, 6) }, list)
+	make("TextLabel", {
+		Size = UDim2.fromOffset(236, 28), Position = UDim2.fromOffset(14, 92), BackgroundTransparency = 1, TextWrapped = true,
+		Text = "Lifetime totals per game (all servers)", Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = MUTED,
+	}, X.ui.gamesPage)
 	ui.gamesList = list
 
-	local rows = {}
+	local rows = {} -- game key -> { frame, scale, bar, name, sub, kills, assists, k, a }
+
+	-- numbers can count up; setNum cancels a running count before setting text directly
 	local function setNum(lbl, n, suffix)
 		lbl:SetAttribute("cu", (lbl:GetAttribute("cu") or 0) + 1)
 		lbl.Text = tostring(n) .. (suffix or "")
@@ -3081,7 +2891,7 @@ do
 		task.spawn(function()
 			local t0, dur = time(), 0.6
 			while time() - t0 < dur do
-				if not X.alive or lbl:GetAttribute("cu") ~= token or not lbl.Parent then return end
+				if lbl:GetAttribute("cu") ~= token or not lbl.Parent then return end
 				local a = 1 - (1 - (time() - t0) / dur) ^ 3
 				lbl.Text = tostring(math.floor(to * a + 0.5)) .. suffix
 				task.wait()
@@ -3101,32 +2911,30 @@ do
 
 	local function makeRow(key)
 		local frame = make("CanvasGroup", {
-			Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = PANEL, BorderSizePixel = 0,
+			Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = PANEL, BorderSizePixel = 0,
 		}, list)
-		make("UICorner", { CornerRadius = UDim.new(0, 9) }, frame)
-		make("UIStroke", { Color = Color3.fromRGB(40, 54, 82), Thickness = 1, Transparency = 0.55 }, frame)
+		make("UICorner", { CornerRadius = UDim.new(0, 8) }, frame)
 		local scale = make("UIScale", { Scale = 1 }, frame)
 		local bar = make("Frame", {
-			Size = UDim2.fromOffset(3, 26), Position = UDim2.fromOffset(0, 8), BackgroundColor3 = OFF, BorderSizePixel = 0,
+			Size = UDim2.fromOffset(3, 22), Position = UDim2.fromOffset(0, 8), BackgroundColor3 = OFF, BorderSizePixel = 0,
 		}, frame)
-		make("UICorner", { CornerRadius = UDim.new(1, 0) }, bar)
 		local name = make("TextLabel", {
-			Size = UDim2.fromOffset(162, 16), Position = UDim2.fromOffset(12, 5), BackgroundTransparency = 1, Text = "",
+			Size = UDim2.fromOffset(134, 16), Position = UDim2.fromOffset(10, 4), BackgroundTransparency = 1, Text = "",
 			Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = TEXT, TextXAlignment = Enum.TextXAlignment.Left,
 			TextTruncate = Enum.TextTruncate.AtEnd,
 		}, frame)
 		local sub = make("TextLabel", {
-			Size = UDim2.fromOffset(162, 12), Position = UDim2.fromOffset(12, 23), BackgroundTransparency = 1, Text = "",
+			Size = UDim2.fromOffset(134, 12), Position = UDim2.fromOffset(10, 22), BackgroundTransparency = 1, Text = "",
 			Font = Enum.Font.Gotham, TextSize = 9, TextColor3 = MUTED, TextXAlignment = Enum.TextXAlignment.Left,
 			TextTruncate = Enum.TextTruncate.AtEnd,
 		}, frame)
 		local kills = make("TextLabel", {
-			Size = UDim2.fromOffset(88, 16), Position = UDim2.fromOffset(178, 5), BackgroundTransparency = 1, Text = "0 kills",
+			Size = UDim2.fromOffset(78, 16), Position = UDim2.fromOffset(146, 4), BackgroundTransparency = 1, Text = "0 kills",
 			Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = ON, TextXAlignment = Enum.TextXAlignment.Right,
 			TextTruncate = Enum.TextTruncate.AtEnd,
 		}, frame)
 		local assists = make("TextLabel", {
-			Size = UDim2.fromOffset(88, 12), Position = UDim2.fromOffset(178, 23), BackgroundTransparency = 1, Text = "0 assists",
+			Size = UDim2.fromOffset(78, 12), Position = UDim2.fromOffset(146, 22), BackgroundTransparency = 1, Text = "0 assists",
 			Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = SUB, TextXAlignment = Enum.TextXAlignment.Right,
 			TextTruncate = Enum.TextTruncate.AtEnd,
 		}, frame)
@@ -3137,6 +2945,7 @@ do
 		return r
 	end
 
+	-- rebuilds/updates every row (current game first, then by kills) and the three totals
 	function ui.gamesRefresh()
 		local GM = X.games
 		local keys = {}
@@ -3161,13 +2970,13 @@ do
 			local visits = tonumber(row.visits) or 0
 			r.frame.LayoutOrder = i
 			r.name.Text = (row.name and row.name ~= "") and row.name or ("Game " .. k)
-			r.sub.Text = (isNow and "Playing now" or ("Played " .. ago(tonumber(row.last)))) .. " • " .. visits .. (visits == 1 and " join" or " joins")
+			r.sub.Text = (isNow and "Playing now" or ("Played " .. ago(tonumber(row.last)))) .. " | " .. visits .. (visits == 1 and " join" or " joins")
 			r.sub.TextColor3 = isNow and ON or MUTED
 			ui.tween(r.bar, 0.3, { BackgroundColor3 = isNow and ON or OFF })
 			if r.k ~= kills then
 				if r.k >= 0 and visible then
-					ui.tween(r.kills, 0.1, { TextSize = 16 })
-					task.delay(0.1, function() if X.alive then ui.tween(r.kills, 0.38, { TextSize = 12 }, Enum.EasingStyle.Back) end end)
+					ui.tween(r.kills, 0.1, { TextSize = 17 })
+					task.delay(0.1, function() ui.tween(r.kills, 0.4, { TextSize = 12 }, Enum.EasingStyle.Back) end)
 					ui.flash(r.frame)
 				end
 				setNum(r.kills, kills, kills == 1 and " kill" or " kills")
@@ -3176,7 +2985,7 @@ do
 			if r.a ~= assists then
 				if r.a >= 0 and visible then
 					ui.tween(r.assists, 0.1, { TextColor3 = TEXT })
-					task.delay(0.1, function() if X.alive then ui.tween(r.assists, 0.45, { TextColor3 = SUB }) end end)
+					task.delay(0.1, function() ui.tween(r.assists, 0.5, { TextColor3 = SUB }) end)
 				end
 				setNum(r.assists, assists, assists == 1 and " assist" or " assists")
 				r.a = assists
@@ -3192,6 +3001,7 @@ do
 		end
 	end
 
+	-- opening the tab: totals count up and the rows pop in one after another
 	function ui.gamesIn()
 		ui.gamesRefresh()
 		local GM = X.games
@@ -3199,11 +3009,11 @@ do
 		for k, r in pairs(rows) do ordered[#ordered + 1] = { k = k, r = r } end
 		table.sort(ordered, function(x, y) return x.r.frame.LayoutOrder < y.r.frame.LayoutOrder end)
 		for i, e in ipairs(ordered) do
-			local d = 0.06 + math.min(i, 10) * 0.04
+			local d = 0.08 + math.min(i, 10) * 0.05
 			e.r.frame.GroupTransparency = 1
-			e.r.scale.Scale = 0.92
-			ui.tween(e.r.frame, 0.28, { GroupTransparency = 0 }, nil, nil, d)
-			ui.tween(e.r.scale, 0.35, { Scale = 1 }, Enum.EasingStyle.Back, nil, d)
+			e.r.scale.Scale = 0.9
+			ui.tween(e.r.frame, 0.3, { GroupTransparency = 0 }, nil, nil, d)
+			ui.tween(e.r.scale, 0.4, { Scale = 1 }, Enum.EasingStyle.Back, nil, d)
 			local row = GM.data[e.k]
 			local kills = tonumber(row.kills) or 0
 			ui.countUp(e.r.kills, kills, kills == 1 and " kill" or " kills")
@@ -3214,6 +3024,7 @@ do
 		ui.countUp(gCount, n)
 	end
 
+	-- called by X.games whenever a kill/assist is added or the game's name arrives
 	function ui.gamesChanged(what)
 		ui.gamesRefresh()
 	end
@@ -3222,44 +3033,44 @@ do
 end
 
 ----------------------------------------------------------------------
--- TELEMETRY TAB: live metrics grid + color-coded event log
+-- DEBUG TAB: live state + event log (so you don't have to open the console)
 ----------------------------------------------------------------------
 dbg = { paths = 0, switches = 0, ghosts = 0, ghostHits = 0, shortcuts = 0, unstable = 0, checks = 0, rays = 0 }
 do
+	-- live stats as a tile grid (4 per row) instead of rows of text
 	local grid = make("Frame", {
-		Size = UDim2.fromOffset(276, 360), Position = UDim2.fromOffset(16, 4), BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(236, 324), Position = UDim2.fromOffset(14, 46), BackgroundTransparency = 1,
 	}, debugPage)
 	make("UIGridLayout", {
-		CellSize = UDim2.fromOffset(66, 34), CellPadding = UDim.new(0, 4),
+		CellSize = UDim2.fromOffset(56, 32), CellPadding = UDim2.fromOffset(4, 4),
 		SortOrder = Enum.SortOrder.LayoutOrder, FillDirectionMaxCells = 4,
 	}, grid)
 	local liveTiles = {}
 	for i, def in ipairs({
 		{ "mode", "MODE" }, { "route", "ROUTE" }, { "tgt", "TARGET" }, { "dist", "DIST" },
 		{ "thp", "TGT HP" }, { "myhp", "MY HP" }, { "fps", "FPS" }, { "ping", "PING" },
-		{ "swings", "SWINGS" }, { "lunges", "LUNGES" }, { "act", "ACT" }, { "state", "STATE" },
+		{ "swings", "SWINGS" }, { "act", "ACT" }, { "assist", "ASSIST" }, { "state", "STATE" },
 		{ "paths", "PATHS" }, { "switch", "SWITCH" }, { "short", "SHORT" }, { "esc", "ESC" },
-		{ "fake", "FAKE" }, { "unstable", "UNSTBL" }, { "blocked", "BLOCKED" }, { "acc", "HIT %" },
-		{ "dmg", "DMG" }, { "dodges", "DODGES" }, { "ganks", "GANKS" }, { "jumps", "JUMPS" },
-		{ "stuck", "STUCK" }, { "twitch", "TWITCH" }, { "targets", "TARGETS" }, { "saved", "SAVED" },
+		{ "fake", "FAKE" }, { "unstable", "UNSTBL" }, { "blocked", "BLOCKED" }, { "acc", "HIT %" }, { "dmg", "DMG" }, { "dodges", "DODGES" },
+		{ "ganks", "GANKS" }, { "jumps", "JUMPS" }, { "stuck", "STUCK" }, { "twitch", "TWITCH" }, { "targets", "TARGETS" }, { "saved", "SAVED" },
 		{ "engage", "ENGAGES" }, { "wl", "W-L" }, { "ttk", "AVG TTK" }, { "dps", "DPS" },
 		{ "combat", "COMBAT %" }, { "react", "REACT %" }, { "fightd", "FIGHT D" }, { "fpslow", "FPS LOW" },
 	}) do
-		liveTiles[def[1]] = makeTile(grid, def[2], UDim2.fromOffset(66, 34), nil, i, 12)
+		liveTiles[def[1]] = makeTile(grid, def[2], UDim2.fromOffset(56, 32), nil, i)
 	end
 
 	local logPanel = make("Frame", {
-		Size = UDim2.fromOffset(280, 300), Position = UDim2.fromOffset(304, 4),
+		Size = UDim2.fromOffset(236, 262), Position = UDim2.fromOffset(290, 46),
 		BackgroundColor3 = PANEL, BorderSizePixel = 0,
 	}, debugPage)
 	make("UICorner", { CornerRadius = UDim.new(0, 12) }, logPanel)
-	make("UIStroke", { Color = ACCENT, Thickness = 1, Transparency = 0.78 }, logPanel)
+	make("UIStroke", { Color = ACCENT, Thickness = 1, Transparency = 0.8 }, logPanel)
 	local logScroll = make("ScrollingFrame", {
-		Size = UDim2.fromOffset(264, 286), Position = UDim2.fromOffset(8, 7), BackgroundTransparency = 1, BorderSizePixel = 0,
-		ScrollBarThickness = 3, ScrollBarImageColor3 = ACCENT, CanvasSize = UDim2.new(),
+		Size = UDim2.fromOffset(222, 250), Position = UDim2.fromOffset(8, 6), BackgroundTransparency = 1, BorderSizePixel = 0,
+		ScrollBarThickness = 3, ScrollBarImageColor3 = SUB, CanvasSize = UDim2.new(),
 		AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y,
 	}, logPanel)
-	make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 3) }, logScroll)
+	make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2) }, logScroll)
 	local function newLabel(text, order)
 		local lbl = make("TextLabel", {
 			Size = UDim2.new(1, -8, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
@@ -3268,22 +3079,22 @@ do
 			TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
 		}, logScroll)
 		lbl.TextTransparency = 1
-		X.ui.tween(lbl, 0.3, { TextTransparency = 0 })
+		X.ui.tween(lbl, 0.35, { TextTransparency = 0 })
 		return lbl
 	end
-	local emptyLabel = newLabel('<font color="#586680">Telemetry stream ready...</font>', 0)
+	local emptyLabel = newLabel('<font color="#5f647a">Nothing logged yet...</font>', 0)
 	local logRows, rowOrder = {}, 0
-
+	-- pause: freezes the list so you can read it; new lines queue up and appear on resume
 	local pauseBtn = make("TextButton", {
-		Size = UDim2.fromOffset(92, 22), Position = UDim2.fromOffset(304, 312), BackgroundColor3 = PANEL2, BorderSizePixel = 0,
-		AutoButtonColor = false, Text = "Pause", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = SUB,
+		Size = UDim2.fromOffset(80, 18), Position = UDim2.fromOffset(290, 320), BackgroundColor3 = PANEL, BorderSizePixel = 0,
+		AutoButtonColor = false, Text = "Pause log", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = SUB,
 	}, debugPage)
 	make("UICorner", { CornerRadius = UDim.new(0, 6) }, pauseBtn)
-	X.ui.pressable(pauseBtn, Color3.fromRGB(36, 48, 76), PANEL2)
+	X.ui.pressable(pauseBtn, Color3.fromRGB(44, 47, 62), PANEL)
 	X.logPaused, X.logPending = false, nil
 	local function refreshPause()
 		local n = X.logPending and #X.logPending or 0
-		pauseBtn.Text = X.logPaused and (n > 0 and ("Resume (" .. n .. ")") or "Resume") or "Pause"
+		pauseBtn.Text = X.logPaused and (n > 0 and ("Resume (" .. n .. ")") or "Resume") or "Pause log"
 		pauseBtn.TextColor3 = X.logPaused and WARN or SUB
 	end
 	X.ui.refreshPause = refreshPause
@@ -3299,66 +3110,60 @@ do
 	end
 	pauseBtn.MouseButton1Click:Connect(function() setPaused(not X.logPaused) end)
 
+	-- sticky line under the list: the last flip/twitch and how many there were. It doesn't scroll away.
 	local flipLabel = make("TextLabel", {
-		Size = UDim2.fromOffset(280, 14), Position = UDim2.fromOffset(304, 342), BackgroundTransparency = 1,
-		Text = "No heading anomalies", Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = MUTED, RichText = true,
+		Size = UDim2.fromOffset(236, 14), Position = UDim2.fromOffset(290, 344), BackgroundTransparency = 1,
+		Text = "No flips yet", Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = MUTED, RichText = true,
 		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
 	}, debugPage)
 	X.ui.setFlip = function(text)
 		flipLabel.Text = '<font color="#fbbf24">' .. text .. "</font>"
 	end
+	local clearBtn = make("TextButton", {
+		Size = UDim2.fromOffset(52, 18), Position = UDim2.fromOffset(472, 320), BackgroundColor3 = PANEL, BorderSizePixel = 0,
+		AutoButtonColor = false, Text = "Clear", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = SUB,
+	}, debugPage)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, clearBtn)
+	X.ui.pressable(clearBtn, Color3.fromRGB(44, 47, 62), PANEL)
 
-	local copyLabel = "Copy" .. (CONFIG.CopyLogKey and (" [" .. CONFIG.CopyLogKey.Name .. "]") or "")
+	-- copy the whole log to the clipboard; the button shows the keybind that does the same thing
+	local copyLabel = "Copy log" .. (CONFIG.CopyLogKey and (" [" .. CONFIG.CopyLogKey.Name .. "]") or "")
 	local copyBtn = make("TextButton", {
-		Size = UDim2.fromOffset(96, 22), Position = UDim2.fromOffset(402, 312), BackgroundColor3 = PANEL2, BorderSizePixel = 0,
-		AutoButtonColor = false, Text = copyLabel, Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = ACCENT,
+		Size = UDim2.fromOffset(88, 18), Position = UDim2.fromOffset(376, 320), BackgroundColor3 = PANEL, BorderSizePixel = 0,
+		AutoButtonColor = false, Text = copyLabel, Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.fromRGB(160, 170, 255),
 	}, debugPage)
 	make("UICorner", { CornerRadius = UDim.new(0, 6) }, copyBtn)
-	X.ui.pressable(copyBtn, Color3.fromRGB(36, 48, 76), PANEL2)
+	X.ui.pressable(copyBtn, Color3.fromRGB(44, 47, 62), PANEL)
 	copyBtn.MouseButton1Click:Connect(function()
 		local ok = X.copyLog()
 		copyBtn.Text = ok and "Copied!" or "No clipboard"
 		copyBtn.TextColor3 = ok and ON or BAD
 		task.delay(1.4, function()
-			if X.alive then copyBtn.Text, copyBtn.TextColor3 = copyLabel, ACCENT end
+			copyBtn.Text, copyBtn.TextColor3 = copyLabel, SUB
 		end)
 	end)
 
-	local clearBtn = make("TextButton", {
-		Size = UDim2.fromOffset(80, 22), Position = UDim2.fromOffset(504, 312), BackgroundColor3 = PANEL2, BorderSizePixel = 0,
-		AutoButtonColor = false, Text = "Clear", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = SUB,
-	}, debugPage)
-	make("UICorner", { CornerRadius = UDim.new(0, 6) }, clearBtn)
-	X.ui.pressable(clearBtn, Color3.fromRGB(36, 48, 76), PANEL2)
-
+	-- event log: one row per event, timestamped; identical repeats collapse into "xN" so flip-flopping shows as a growing count
 	local lastMsg, lastLogAt, repeats = nil, 0, 1
 	local function escapeRich(t)
-		t = t:gsub("&", "&amp;")
-		t = t:gsub("<", "&lt;")
-		t = t:gsub(">", "&gt;")
+		t = t:gsub("&", "&")
+		t = t:gsub("<", "<")
+		t = t:gsub(">", ">")
 		return t
-	end
-	local function msgColor(msg)
-		if msg:find("^KILL") then return "#10e6a0" end
-		if msg:find("^DEATH") or msg:find("error") then return "#f87171" end
-		if msg:find("^dodge") or msg:find("unstable") or msg:find("stuck") or msg:find("flung") then return "#fbbf24" end
-		if msg:find("^plan") or msg:find("^style") or msg:find("^adapt") or msg:find("^gank") then return "#38bdf8" end
-		return "#e2e8f0"
 	end
 	local function stamp()
 		local t = math.floor(time())
 		return string.format("%d:%02d", math.floor(t / 60), t % 60)
 	end
 	local function rowText(msg, count)
-		local col = msgColor(msg)
-		local t = string.format('<font color="#64748b">%s</font> <font color="%s">%s</font>', stamp(), col, escapeRich(msg))
-		if count > 1 then t = t .. string.format(' <font color="#f87171">×%d</font>', count) end
+		local t = string.format('<font color="#8c92a8">%s</font> %s', stamp(), escapeRich(msg))
+		if count > 1 then t = t .. string.format(' <font color="#f87171">x%d</font>', count) end
 		return t
 	end
 	dlog = function(msg)
-		if CONFIG.DebugPrint then print("[ApexBlade] " .. msg) end
+		if CONFIG.DebugPrint then print("[SwordBot] " .. msg) end
 		if not CONFIG.DebugLog then return end
-		if X.logPaused then
+		if X.logPaused then -- paused: keep the line for when you resume (the copy/clipboard buffer still gets everything)
 			X.logPending = X.logPending or {}
 			if #X.logPending < 300 then table.insert(X.logPending, msg) end
 			if X.ui and X.ui.refreshPause then X.ui.refreshPause() end
@@ -3370,7 +3175,7 @@ do
 			repeats += 1
 			lastLogAt = now
 			logRows[#logRows].Text = rowText(msg, repeats)
-			logRows[#logRows].TextColor3 = WARN
+			logRows[#logRows].TextColor3 = WARN -- repeated event: flashes
 			X.ui.tween(logRows[#logRows], 0.5, { TextColor3 = TEXT })
 		else
 			lastMsg, repeats, lastLogAt = msg, 1, now
@@ -3383,25 +3188,25 @@ do
 			end
 		end
 		if atBottom then
-			task.defer(function() if X.alive and logScroll.Parent then logScroll.CanvasPosition = Vector2.new(0, 1e6) end end)
+			task.defer(function() logScroll.CanvasPosition = Vector2.new(0, 1e6) end)
 		end
 	end
 	clearBtn.Activated:Connect(function()
 		for _, r in ipairs(logRows) do r:Destroy() end
 		logRows, lastMsg, repeats = {}, nil, 1
-		table.clear(X.logBuf)
 		dbg.paths, dbg.switches, dbg.ghosts, dbg.ghostHits, dbg.shortcuts, dbg.unstable, dbg.checks, dbg.rays = 0, 0, 0, 0, 0, 0, 0, 0
 		X.resetStats()
 		emptyLabel.Visible = true
 	end)
 
+	-- don't drag the card when the finger/mouse is on the log (it needs to scroll)
 	overLog = function(pos)
 		local box = X.ui.tab == "games" and X.ui.gamesList or (debugOpen and logScroll or insightBox)
-		if not box or not box.Visible then return false end
 		local p = box.AbsolutePosition - gui.AbsolutePosition
 		local sz = box.AbsoluteSize
 		return pos.X >= p.X and pos.X <= p.X + sz.X and pos.Y >= p.Y and pos.Y <= p.Y + sz.Y
 	end
+	-- data[key] = { text, optional color }
 	local FLASH = { mode = true, state = true, tgt = true, wl = true, engage = true }
 	setLive = function(data)
 		for key, lbl in pairs(liveTiles) do
@@ -3415,7 +3220,7 @@ do
 	end
 end
 
--- Dragging (tracked in X.conns)
+-- dragging: grab the card anywhere (the switch still works as a button), stays on screen
 do
 	card.Active = true
 	local dragging, dragStart, startOffset
@@ -3431,7 +3236,7 @@ do
 			end)
 		end
 	end)
-	table.insert(X.conns, UserInputService.InputChanged:Connect(function(input)
+	UserInputService.InputChanged:Connect(function(input)
 		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
 			local delta = input.Position - dragStart
 			local maxX = gui.AbsoluteSize.X - card.AbsoluteSize.X
@@ -3440,7 +3245,7 @@ do
 			local y = math.clamp(startOffset.Y + delta.Y, 0, math.max(maxY, 0))
 			card.Position = UDim2.fromOffset(x, y)
 		end
-	end))
+	end)
 end
 
 do
@@ -3452,7 +3257,7 @@ function showTarget(p)
 		ui.setAvatar("")
 		nameLabel.Text = "No target"
 		ui.targetIn(false)
-		ui.setHp(0, nil, "-- / --")
+		ui.setHp(0)
 		return
 	end
 	shownUserId = p.UserId
@@ -3468,7 +3273,7 @@ function showTarget(p)
 			local ok, content = pcall(function()
 				return Players:GetUserThumbnailAsync(uid, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)
 			end)
-			if ok and X.alive then
+			if ok then
 				thumbs[uid] = content
 				if shownUserId == uid then ui.setAvatar(content) end
 			end
@@ -3480,23 +3285,26 @@ end
 function paintSwitch()
 	local ui = X.ui
 	ui.tween(switch, 0.25, { BackgroundColor3 = enabled and ON or OFF })
-	ui.tween(knob, 0.34, { Position = enabled and UDim2.fromOffset(27, 3) or UDim2.fromOffset(3, 3) }, Enum.EasingStyle.Back)
-	ui.tween(knob, 0.09, { Size = UDim2.fromOffset(23, 18) })
-	task.delay(0.09, function() if X.alive then ui.tween(knob, 0.22, { Size = UDim2.fromOffset(18, 18) }, Enum.EasingStyle.Back) end end)
+	ui.tween(knob, 0.34, { Position = enabled and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3) }, Enum.EasingStyle.Back)
+	-- squash & stretch while it slides
+	ui.tween(knob, 0.09, { Size = UDim2.fromOffset(25, 20) })
+	task.delay(0.09, function() ui.tween(knob, 0.22, { Size = UDim2.fromOffset(20, 20) }, Enum.EasingStyle.Back) end)
 	ui.setRunning(enabled)
 end
 
 local modeLabels = {
-	Idle = "Scanning...", Wandering = "Wandering", Chasing = "Chasing", Circling = "Tip-Spacing", Committing = "Attacking",
-	Flanking = "Flank Leap", Backstab = "Backstabbing", Retreating = "Retreating", Escaping = "Escaping Floor",
-	Lurking = "Lurking", Feinting = "Feinting", Hopping = "Hop-In", Lunging = "Lunging", Stalking = "Stalking",
-	Backhopping = "Backhop", Baiting = "Baiting", Juking = "Juking",
+	Idle = "Scanning...", Wandering = "Wandering", Chasing = "Chasing", Circling = "Circling", Committing = "Attacking",
+	Flanking = "Jumping over", Backstab = "Backstabbing", Retreating = "Retreating", Escaping = "Escaping floor", Lurking = "Lurking", Feinting = "Feinting", Hopping = "Hopping", Lunging = "Lunging", Stalking = "Stalking", Backhopping = "Backhop", Baiting = "Baiting",
 }
+local function routeText()
+	if not target then return "no target" end
+	if directOK then return "straight line" end
+	if wps then return string.format("path %d/%d", math.min(wpIdx, #wps), #wps) end
+	return "no path yet"
+end
 local SHORT_MODE = {
-	Idle = "Idle", Wandering = "Wander", Chasing = "Chase", Circling = "Space", Committing = "Attack",
-	Flanking = "Flank", Backstab = "Stab", Retreating = "Retreat", Escaping = "Escape", Lurking = "Lurk",
-	Feinting = "Feint", Hopping = "Hop", Lunging = "Lunge", Stalking = "Stalk", Backhopping = "Backhop",
-	Baiting = "Bait", Juking = "Juke",
+	Idle = "Idle", Wandering = "Wander", Chasing = "Chase", Circling = "Circle", Committing = "Attack",
+	Flanking = "Flank", Backstab = "Stab", Retreating = "Retreat", Escaping = "Escape", Lurking = "Lurk", Feinting = "Feint",
 }
 local function hpColor(frac) return BAD:Lerp(ON, frac) end
 local function refreshLive(dodging)
@@ -3527,8 +3335,8 @@ local function refreshLive(dodging)
 		fps = { tostring(math.floor(X.fps + 0.5)), X.fps < 30 and BAD or TEXT },
 		ping = { ping and (ping .. "ms") or "-", (ping and ping > 200) and BAD or TEXT },
 		swings = { tostring(swings) },
-		lunges = { tostring(st.lunges or 0), ACCENT },
 		act = { tostring(st.activates) },
+		assist = { tostring(st.assists) },
 		state = { state, stateCol },
 		paths = { tostring(dbg.paths) },
 		switch = { tostring(dbg.switches) },
@@ -3575,25 +3383,27 @@ function trackMode()
 end
 end
 
-X.STYLE_TACTICS = {
-	["kiter"]            = { lead = 1.3, feint = 0.6, circle = 0.6, lunge = 1.6 },
-	["aggressive"]       = { feint = 1.3, circle = 1.2, lunge = 0.8 },
-	["passive"]          = { stalk = 1.8, feint = 1.2, circle = 0.7 },
-	["heals up and runs"] = { lead = 1.4, feint = 0.7, circle = 0.5, lunge = 1.6 },
-	["jumper"]           = { juke = 1.4, lunge = 0.6, feint = 0.8 },
-	["orbiter"]          = { lead = 1.2, circle = 0.6 },
-	["waiter"]           = { circle = 1.4, lead = 0.8 },
-	["counter-puncher"]  = { feint = 0.5, juke = 1.2 },
-	["sniper"]           = { lead = 1.2, lunge = 1.4, circle = 0.6 },
-	["brawler"]          = { circle = 0.5, feint = 1.3 },
-	["hit-and-run"]      = { lunge = 1.8, lead = 1.3, circle = 0.8 },
-	["turtle"]           = { stalk = 1.5, feint = 1.3, lead = 0.9 },
-	["ambusher"]         = { stalk = 0.4, feint = 1.5, circle = 1.3 },
-	["hop-dodger"]       = { feint = 0.7, juke = 1.3 },
-	["zigzagger"]        = { lunge = 0.5, juke = 0.6, circle = 0.8 },
+-- how each style changes what we do (multipliers on the existing choices; missing = 1 = unchanged)
+X.STYLE_TACTICS = { -- on X: this table used to be a local inside trackMode(), so step() saw nil and failed on every style lookup
+	["kiter"]            = { lead = 1.3, feint = 0.6, circle = 0.6, lunge = 1.6 },   -- they back off: cut them off, lunge when they flee, don't wait for them
+	["aggressive"]       = { feint = 1.3, circle = 1.2, lunge = 0.8 },                -- they come to us: bait their swings, keep our distance a bit longer
+	["passive"]          = { stalk = 1.8, feint = 1.2, circle = 0.7 },                -- they wait: go to them, don't circle forever
+	["heals up and runs"] = { lead = 1.4, feint = 0.7, circle = 0.5, lunge = 1.6 },   -- finish them before they recover and run
+	["jumper"]           = { juke = 1.4, lunge = 0.6, feint = 0.8 },                  -- they hop a lot: sidestep more, don't lunge into the hop
+	["orbiter"]          = { lead = 1.2, circle = 0.6 },                              -- they circle us: cut across the circle instead of orbiting
+	["waiter"]           = { circle = 1.4, lead = 0.8 },                              -- they strike first: wait them out, punish the whiff
+	["counter-puncher"]  = { feint = 0.5, juke = 1.2 },                               -- they hit back right after being hit: don't bait them, keep moving
+	["sniper"]           = { lead = 1.2, lunge = 1.4, circle = 0.6 },                -- they fight from far off: close the distance fast
+	["brawler"]          = { circle = 0.5, feint = 1.3 },                             -- they fight up close: circling is pointless, bait them
+	["hit-and-run"]      = { lunge = 1.8, lead = 1.3, circle = 0.8 },                 -- they tag and leave: chase the leave, punish it
+	["turtle"]           = { stalk = 1.5, feint = 1.3, lead = 0.9 },                  -- they stay put and dodge: go in and make them move
+	["ambusher"]         = { stalk = 0.4, feint = 1.5, circle = 1.3 },                -- they wait and strike: don't walk into it, bait it out
+	["hop-dodger"]       = { feint = 0.7, juke = 1.3 },                               -- they dodge by hopping back: wait for the landing, sidestep more
+	["zigzagger"]        = { lunge = 0.5, juke = 0.6, circle = 0.8 },                 -- they change direction constantly: don't predict, don't lunge
 	["balanced"]         = {},
 }
 
+-- one label for how this player fights, from the signals we've measured (nil until we know them well enough)
 function X.styleOf(pr)
 	if not pr or pr.samples < 80 then return nil end
 	if pr.heals > 0.5 and pr.retreat > 0.4 then return "heals up and runs" end
@@ -3614,6 +3424,7 @@ function X.styleOf(pr)
 	return "balanced"
 end
 
+-- the player's style, re-checked once a minute: between checks it stays as it was (no flip-flopping each frame)
 local STYLE_RECHECK = 60
 function X.currentStyle(pr)
 	if not pr then return nil end
@@ -3634,74 +3445,85 @@ end
 
 local function insightText()
 	if not profile then return "Waiting for a target..." end
-	local gankLine = (CONFIG.Gank and G.on and G.why) and ('<font color="#fb923c">◆</font> gank: ' .. G.why) or nil
+	local gankLine = (CONFIG.Gank and G.on and G.why) and ('<font color="#fb923c">•</font> gank: ' .. G.why) or nil
 	if profile.samples < 80 then
-		return string.format("Scanning movement pattern... (%d/80)", profile.samples) .. (gankLine and ("\n" .. gankLine) or "")
+		return string.format("Learning their movement... (%d/80)", profile.samples) .. (gankLine and ("\n" .. gankLine) or "")
 	end
 	local parts = {}
 	local style = X.currentStyle(profile)
-	if style then table.insert(parts, "style: <b>" .. style .. "</b>") end
+	if style then table.insert(parts, "style: " .. style) end
 	local b = profile.strafeBias
-	table.insert(parts, b > 0.15 and "strafe bias: right" or (b < -0.15 and "strafe bias: left" or "strafe bias: neutral"))
+	table.insert(parts, b > 0.15 and "dodges right" or (b < -0.15 and "dodges left" or "no side bias"))
 	if profile.flipInterval and profile.flips >= 3 then
-		table.insert(parts, string.format("flip rhythm: ~%.1fs", profile.flipInterval))
+		table.insert(parts, string.format("flips ~%.1fs", profile.flipInterval))
 	end
-	table.insert(parts, string.format("jump rate: %.1f/s", profile.jumpRate))
-	if profile.retreat > 0.6 then table.insert(parts, "tends to retreat")
-	elseif profile.rush > 0.6 then table.insert(parts, "rushes aggressively")
-	elseif profile.idle > 0.5 then table.insert(parts, "holds position") end
-	table.insert(parts, string.format("preferred range: ~%.0f studs", profile.range))
+	table.insert(parts, string.format("jumps %.1f/s", profile.jumpRate))
+	if profile.retreat > 0.6 then table.insert(parts, "runs away")
+	elseif profile.rush > 0.6 then table.insert(parts, "rushes in")
+	elseif profile.idle > 0.5 then table.insert(parts, "stands still") end
+	table.insert(parts, string.format("fights at ~%.0f studs", profile.range))
 	if profile.theirSwings >= 3 and profile.swingGap and profile.swingRange then
-		table.insert(parts, string.format("swing cadence: %.1fs @ %.1f studs", profile.swingGap, profile.swingRange))
+		table.insert(parts, string.format("swings every %.1fs from %.1f studs", profile.swingGap, profile.swingRange))
 	end
-	if PL.bestFor(profile) then table.insert(parts, "best counter-plan: " .. PL.bestFor(profile)) end
+	if PL.bestFor(profile) then table.insert(parts, "best plan: " .. PL.bestFor(profile)) end
 	if profile.wins + profile.losses > 0 then
-		table.insert(parts, string.format("matchup record: %d-%d", profile.wins, profile.losses))
+		table.insert(parts, string.format("record vs them %d-%d", profile.wins, profile.losses))
 	end
 	if profile.orbit > 0.5 and math.abs(profile.orbitSpin) > 0.5 then
-		table.insert(parts, "orbits (" .. (profile.orbitSpin > 0 and "CW" or "CCW") .. ")")
+		table.insert(parts, "circles me (" .. (profile.orbitSpin > 0 and "clockwise" or "counter-clockwise") .. ")")
 	end
 	if profile.engagements >= 3 then
 		if profile.firstStrike > 0.6 then table.insert(parts, "strikes first")
-		elseif profile.firstStrike < 0.3 then table.insert(parts, "waits to counter") end
+		elseif profile.firstStrike < 0.3 then table.insert(parts, "waits for me to swing") end
 	end
 	if profile.hitsLanded >= 3 then
-		if profile.counterRate > 0.6 then table.insert(parts, "instant counter-swings") end
-		if profile.fleeHit > 0.6 then table.insert(parts, "disengages on hit") end
+		if profile.counterRate > 0.6 then table.insert(parts, "hits back when hit") end
+		if profile.fleeHit > 0.6 then table.insert(parts, "runs when hit") end
 	end
-	if profile.lowSamples >= 20 and profile.lowHpRun > 0.6 then table.insert(parts, "flees when low HP") end
-	if profile.theirSwings >= 5 and profile.jumpSwing > 0.5 then table.insert(parts, "aerial swinger") end
-	if profile.ourSwings >= 3 and profile.dodgeBack > 0.5 then table.insert(parts, "backsteps swings") end
-	if profile.ourSwings >= 3 and profile.dodgeHop > 0.5 then table.insert(parts, "hop-dodges swings") end
+	if profile.lowSamples >= 20 and profile.lowHpRun > 0.6 then table.insert(parts, "runs at low hp") end
+	if profile.theirSwings >= 5 and profile.jumpSwing > 0.5 then table.insert(parts, "swings from the air") end
+	if profile.ourSwings >= 3 and profile.dodgeBack > 0.5 then table.insert(parts, "backsteps") end
+	if profile.ourSwings >= 3 and profile.dodgeHop > 0.5 then table.insert(parts, "hop-dodges") end
 	if profile.ourSwings >= 3 then
-		table.insert(parts, string.format("evasion rate: %d%%", math.floor(profile.dodgesOurs * 100 + 0.5)))
+		table.insert(parts, string.format("dodges %d%% of my swings", math.floor(profile.dodgesOurs * 100 + 0.5)))
+	end
+	-- more checks, each shown only when it's actually measured
+	if profile.speed > 11 then table.insert(parts, "moves fast")
+	elseif profile.speed < 4 and profile.samples > 200 then table.insert(parts, "moves slowly") end
+	if profile.approach > 0.55 then table.insert(parts, "closes in on me")
+	elseif profile.approach < 0.2 and profile.samples > 200 then table.insert(parts, "waits for me to come in") end
+	if profile.heals > 0.3 then table.insert(parts, "heals when away from me") end
+	if profile.ourSwings >= 5 then
+		if profile.dodgesOurs > 0.7 then table.insert(parts, "dodges most of my swings")
+		elseif profile.dodgesOurs < 0.2 then table.insert(parts, "rarely dodges my swings") end
 	end
 	if profile.hitN >= 4 and profile.hitDist then
-		table.insert(parts, string.format("connects at ~%.1f studs", profile.hitDist))
+		table.insert(parts, string.format("I hit them from ~%.1f studs", profile.hitDist))
 	end
 	if profile.missN >= 4 and profile.missDist and profile.missDist > 0 then
-		table.insert(parts, string.format("whiffs past ~%.1f studs", profile.missDist))
+		table.insert(parts, string.format("my misses are ~%.1f studs out", profile.missDist))
 	end
 	if profile.wins + profile.losses >= 3 then
 		local r = profile.wins / math.max(profile.wins + profile.losses, 1)
-		table.insert(parts, string.format("win rate: %d%%", math.floor(r * 100 + 0.5)))
+		table.insert(parts, string.format("I win %d%% of our fights", math.floor(r * 100 + 0.5)))
 	end
+	if profile.trade > 0.6 then table.insert(parts, "trades blows evenly") end
 	do
 		local bestName, bestRate, bestN
 		for k, v in pairs(profile.tact) do
 			if v.n >= 4 and (not bestRate or v.rate > bestRate) then bestName, bestRate, bestN = k, v.rate, v.n end
 		end
 		if bestName then
-			table.insert(parts, string.format("top tactic: %s (%d%% / %d)", bestName, math.floor(bestRate * 100 + 0.5), bestN))
+			table.insert(parts, string.format("my best vs them: %s (%d%% of %d swings)", bestName, math.floor(bestRate * 100 + 0.5), bestN))
 		end
 		if X.reach(profile) < CONFIG.AttackRange then
-			table.insert(parts, string.format("tightened swing cap: %.1f studs", X.reach(profile)))
+			table.insert(parts, string.format("only swinging inside %.1f studs (far swings whiff)", X.reach(profile)))
 		end
 	end
 	local lines = {}
 	if gankLine then table.insert(lines, gankLine) end
 	for _, part in ipairs(parts) do
-		table.insert(lines, '<font color="#38bdf8">▸</font> ' .. part)
+		table.insert(lines, '<font color="#34d399">•</font> ' .. part)
 	end
 	return table.concat(lines, "\n")
 end
@@ -3709,22 +3531,21 @@ end
 function updateUI(dodging)
 	local ui = X.ui
 	if debugOpen then refreshLive(dodging) end
-	if ui.dragHint then
+	if X.ui.dragHint then
 		if X.stepErr then
-			ui.dragHint.Text = "ERROR: " .. X.stepErr:sub(1, 140)
-			ui.dragHint.TextColor3 = BAD
+			X.ui.dragHint.Text = "ERROR: " .. X.stepErr:sub(1, 160)
+			X.ui.dragHint.TextColor3 = BAD
 		else
-			ui.dragHint.Text = "Drag header or card to move  •  " .. CONFIG.Keybind.Name .. " toggle  •  – compact HUD"
-			ui.dragHint.TextColor3 = MUTED
+			X.ui.dragHint.Text = "Drag anywhere to move  |  " .. CONFIG.Keybind.Name .. " = on/off"
+			X.ui.dragHint.TextColor3 = MUTED
 		end
 	end
-	if ui.planChip then
-		ui.planChip.Text = "PLAN: " .. string.upper(tostring(PL.name or "Patient"))
-	end
+	-- session tiles (kept up to date even while the bot is off)
 	do
 		local sess = X.sess
 		local streakText = string.format("%d / %d", sess.streak, sess.best)
 		if ui.tStreak.Text ~= streakText then
+			-- pop + floating "+1" when the streak grows (not when it resets to 0 on a death)
 			if sess.streak > (X.lastStreak or 0) and ui.tStreak.Text ~= "-" then
 				ui.bump(ui.tStreak, ON)
 				ui.float(ui.tStreak, "+1", ON)
@@ -3743,7 +3564,7 @@ function updateUI(dodging)
 			if ui.tAssists.Text ~= "-" then ui.bump(ui.tAssists, SUB) end
 			ui.tAssists.Text = at
 		end
-		do
+		do -- lifetime totals for this game / all games (bump + floating +1 when they grow)
 			local GM = X.games
 			local totalK, totalA, nGames = GM.totals()
 			for _, def in ipairs({
@@ -3767,35 +3588,27 @@ function updateUI(dodging)
 			or string.format("%d:%02d", math.floor(sec / 60), sec % 60)
 	end
 	if not enabled then
-		ui.setState("off", "Standby", SUB)
-		ui.setHp(0, nil, "-- / --")
-		if ui.swordBadge then ui.swordBadge.Text, ui.swordBadge.TextColor3 = "OFF", MUTED end
-		insight.Text = "Press " .. CONFIG.Keybind.Name .. " or toggle switch to engage"
+		ui.setState("off", "Off", SUB)
+		ui.setHp(0)
+		insight.Text = "Press " .. CONFIG.Keybind.Name .. " to enable"
 		return
 	end
 	if target and tHum then
 		local key = dodging and "Dodging" or mode
 		local label = dodging and "Dodging" or (modeLabels[mode] or mode)
 		if CONFIG.Gank and G.on and not dodging and (mode == "Backstab" or mode == "Committing") then label = "Ganking" end
-		if inCombat and not dodging and mode ~= "Idle" and mode ~= "Wandering" and PL.name then label = label .. " • " .. PL.name end
-		ui.setState(key, string.format("%s  •  %.1fm", label, dist), ui.modeColor[key] or SUB)
-		local maxH = math.max(tHum.MaxHealth, 1)
-		local frac = math.clamp(tHum.Health / maxH, 0, 1)
-		ui.setHp(frac, hpColor(frac), string.format("%d/%d", math.floor(tHum.Health + 0.5), math.floor(maxH + 0.5)))
-		if ui.swordBadge then
-			local ph = X.enemySwordPhase(time())
-			if ph == "Lunge" then ui.swordBadge.Text, ui.swordBadge.TextColor3 = "LUNGE!", BAD
-			elseif ph == "Slash" then ui.swordBadge.Text, ui.swordBadge.TextColor3 = "SLASH", WARN
-			elseif ph == "Recovery" then ui.swordBadge.Text, ui.swordBadge.TextColor3 = "RECOVER", ON
-			else ui.swordBadge.Text, ui.swordBadge.TextColor3 = targetArmed and "ARMED" or "IDLE", SUB end
-		end
+		-- the fighting plan this player is being handled with (Kite, Ambush, ...), shown while we're in a fight
+		if inCombat and not dodging and mode ~= "Idle" and mode ~= "Wandering" and PL.name then label = label .. " / " .. PL.name end
+		ui.setState(key, string.format("%s | %.0f studs", label, dist), ui.modeColor[key] or SUB)
+		local frac = math.clamp(tHum.Health / math.max(tHum.MaxHealth, 1), 0, 1)
+		ui.setHp(frac, hpColor(frac))
 	else
-		local why = X.stepErr and ("err: " .. X.stepErr:sub(1, 50)) or X.frameWhy or X.wanderWhy or "scanning"
-		ui.setState("wander", "Patrol  •  " .. why, SUB)
-		ui.setHp(0, nil, "-- / --")
-		if ui.swordBadge then ui.swordBadge.Text, ui.swordBadge.TextColor3 = "SCAN", MUTED end
+		local why = X.stepErr and ("frame error: " .. X.stepErr:sub(1, 60)) or X.frameWhy or X.wanderWhy or "no one in range"
+		ui.setState("wander", "Wandering | " .. why, SUB)
+		ui.setHp(0)
 	end
 	insight.Text = insightText()
+	-- KO / death counters pop and float a "+1" when they change
 	local ko, de = tostring(kos), tostring(deaths)
 	if statKO.Text ~= ko then
 		if statKO.Text ~= "-" then ui.bump(statKO, ON) ui.float(statKO, "+1", ON) end
@@ -3806,62 +3619,53 @@ function updateUI(dodging)
 		statDeaths.Text = de
 	end
 	local realKills = X.sess.kills
-	local kd = deaths > 0 and realKills / deaths or realKills
+	local kd = deaths > 0 and realKills / deaths or realKills -- K/D counts only kills you actually got
 	statKD.Text = string.format("%.2f", kd)
 	statKD.TextColor3 = (realKills + deaths == 0) and TEXT or (kd >= 1 and ON or BAD)
 end
 
+
+-- every visible piece fades and slides in once on load, staggered, even the ones that never change
 function X.introAnimate()
 	if CONFIG.AnimateUI == false then return end
 	local i = 0
 	for _, o in ipairs(gui:GetDescendants()) do
-		if o:IsA("GuiObject") or o:IsA("UIStroke") then
+		local ok = o:IsA("GuiObject") or o:IsA("UIStroke")
+		if ok then
 			i += 1
-			local delay = math.min(i * 0.009, 0.6)
+			local delay = math.min(i * 0.012, 0.8)
 			X.uiCall(function()
 				if o:IsA("UIStroke") then
 					local t = o.Transparency
 					o.Transparency = 1
-					X.ui.tween(o, 0.35, { Transparency = t }, nil, nil, delay)
+					X.ui.tween(o, 0.4, { Transparency = t }, nil, nil, delay)
 				elseif o:IsA("TextLabel") or o:IsA("TextButton") then
 					local bg, tt = o.BackgroundTransparency, o.TextTransparency
 					o.BackgroundTransparency, o.TextTransparency = 1, 1
-					X.ui.tween(o, 0.35, { BackgroundTransparency = bg, TextTransparency = tt }, nil, nil, delay)
+					X.ui.tween(o, 0.4, { BackgroundTransparency = bg, TextTransparency = tt }, nil, nil, delay)
 				elseif o:IsA("ImageLabel") or o:IsA("ImageButton") then
 					local bg, it = o.BackgroundTransparency, o.ImageTransparency
 					o.BackgroundTransparency, o.ImageTransparency = 1, 1
-					X.ui.tween(o, 0.35, { BackgroundTransparency = bg, ImageTransparency = it }, nil, nil, delay)
+					X.ui.tween(o, 0.4, { BackgroundTransparency = bg, ImageTransparency = it }, nil, nil, delay)
 				elseif o:IsA("CanvasGroup") then
 					local g = o.GroupTransparency
 					o.GroupTransparency = 1
-					X.ui.tween(o, 0.35, { GroupTransparency = g }, nil, nil, delay)
+					X.ui.tween(o, 0.4, { GroupTransparency = g }, nil, nil, delay)
 				else
 					local bg = o.BackgroundTransparency
 					o.BackgroundTransparency = 1
-					X.ui.tween(o, 0.35, { BackgroundTransparency = bg }, nil, nil, delay)
+					X.ui.tween(o, 0.4, { BackgroundTransparency = bg }, nil, nil, delay)
 				end
 			end)
 		end
 	end
 end
-
--- Stealth UI Parenting: gethui() -> protect_gui/CoreGui -> PlayerGui fallback
+-- parent the whole UI last, after every piece is built: gethui() when HiddenUI is on,
+-- falling back to PlayerGui if the executor refuses that container
 do
 	X.uiCall(X.introAnimate)
 	local parented = false
-	if CONFIG.HiddenUI then
-		if gethui then
-			parented = pcall(function() gui.Parent = gethui() end) and gui.Parent ~= nil
-		end
-		if not parented then
-			local protect = (syn and syn.protect_gui) or protectgui or protect_gui
-			local core = safeService("CoreGui")
-			if protect and core then
-				pcall(protect, gui)
-				parented = pcall(function() gui.Parent = core end) and gui.Parent ~= nil
-			end
-		end
-	end
+	if CONFIG.HiddenUI and gethui then parented = pcall(function() gui.Parent = gethui() end) and gui.Parent ~= nil end
 	if not parented then gui.Parent = player:WaitForChild("PlayerGui") end
 end
 end
@@ -3982,12 +3786,12 @@ function X.watchFloor(part)
 			wps, lastPath = nil, 0 -- a route over it may now be wrong: re-path
 		end
 	end
-	table.insert(X.conns, part:GetPropertyChangedSignal("Transparency"):Connect(function()
+	part:GetPropertyChangedSignal("Transparency"):Connect(function()
 		local n = part.Transparency
 		if n > w.tr + 0.01 then flag("fading out") end
 		w.tr = n
-	end))
-	table.insert(X.conns, part:GetPropertyChangedSignal("CanCollide"):Connect(function() flag("CanCollide toggled") end))
+	end)
+	part:GetPropertyChangedSignal("CanCollide"):Connect(function() flag("CanCollide toggled") end)
 	return w
 end
 
@@ -4556,7 +4360,7 @@ end
 -- can we get up to a height change dy with speed spd? returns the horizontal distance and the time in the air
 function X.jumpReach(dy, spd)
 	local g = math.max(Workspace.Gravity, 1)
-	local v = humanoid.UseJumpPower and humanoid.JumpPower or math.sqrt(2 * g * math.max(humanoid.JumpHeight, 0.1))
+	local v = math.sqrt(2 * g * math.max(humanoid.JumpHeight, 0.1)) -- take-off speed for the character's jump height
 	local peak = v * v / (2 * g)
 	if dy > peak then return 0, 0 end
 	local tAir = (v + math.sqrt(math.max(v * v - 2 * g * dy, 0))) / g -- time until we are dy above the start (falling back)
@@ -4600,7 +4404,7 @@ end
 
 local function findShortcut(pos)
 	local JUMP = Enum.PathWaypointAction.Jump
-	local maxH = jumpStats()
+	local maxH, reach = jumpStats()
 	local feetY = pos.Y - 3
 	local first = wps[wpIdx]
 	if not first or first.Action == JUMP then return nil end
@@ -4949,53 +4753,35 @@ function X.awayFrom(pos)
 	return sum.Unit
 end
 
--- Minimal rotation-only CFrame turning (preserves position; only writes when AutoRotate cannot face while strafing).
+-- turn the character toward a point by writing its CFrame (eased, capped by CONFIG.MaxTurnRate). This is what lets the
+-- bot face its target so its swings land in front of it.
 local function turnToward(point, dt)
-	if not (hrp and humanoid) or humanoid.Sit or humanoid.PlatformStand then return end
 	local cf = hrp.CFrame
 	local want = flat(point - cf.Position)
-	if want.Magnitude < 0.8 then return end
+	if want.Magnitude < 0.9 then return end -- right on top of them the heading flips wildly: just hold it
 	local look = flat(cf.LookVector)
-	if look.Magnitude < 0.05 then return end
 	local curYaw = math.atan2(-look.X, -look.Z)
 	local wantYaw = math.atan2(-want.X, -want.Z)
 	local diff = (wantYaw - curYaw + math.pi) % (2 * math.pi) - math.pi
-	if math.abs(diff) < math.rad(3.2) then return end
+	if math.abs(diff) < math.rad(3) then return end -- deadzone: no micro-corrections
 	local maxStep = math.rad(CONFIG.MaxTurnRate) * dt
-	local stepYaw = math.clamp(diff * (1 - math.exp(-dt * 15)), -maxStep, maxStep)
+	local stepYaw = math.clamp(diff * (1 - math.exp(-dt * 12)), -maxStep, maxStep) -- eases in, so it can't overshoot and wobble
 	hrp.CFrame = CFrame.new(cf.Position) * CFrame.Angles(0, curYaw + stepYaw, 0)
 end
 
--- Opponent sword phase tracker (ClassicSword toolanim + Grip changes).
--- Distinguishes active Slash/Lunge hitbox frames from post-swing Recovery frames.
-X.enemySword = { state = "Idle", since = -100, activeUntil = -100, recoverUntil = -100 }
-function X.enemySwordPhase(now)
-	local es = X.enemySword
-	if now < es.activeUntil then return es.state, es.activeUntil - now end
-	if now < es.recoverUntil then return "Recovery", es.recoverUntil - now end
-	return "Idle", 0
-end
-
+-- Swing detection for the Roblox ClassicSword (no Animation instances).
+-- When someone swings, the sword script adds a "toolanim" StringValue to the tool
+-- and changes the tool's grip. Both replicate, so we just listen for them.
 local lastTargetSwing = -100
 local watchTargetSwings, targetSwinging
 do
 local swingConns = {}
 local lastCountedSwing = -100
 
-local function recordTargetSwing(t, kind)
-	local es = X.enemySword
-	local isLunge = kind == "Lunge"
-	local activeDur = isLunge and 0.55 or 0.34
-	local recDur = isLunge and 0.42 or 0.28
-	if t >= es.since + 0.12 or isLunge then
-		es.state = kind
-		es.since = t
-		es.activeUntil = t + activeDur
-		es.recoverUntil = t + activeDur + recDur
-	end
-
+-- learn their swing habits (distance they swing from, time between swings)
+local function recordTargetSwing(t)
 	local gap = t - lastCountedSwing
-	if gap < 0.3 then return end
+	if gap < 0.3 then return end -- one swing fires several grip changes
 	local pr = profile
 	if pr and tHrp and hrp and hrp.Parent then
 		local sd = flat(tHrp.Position - hrp.Position).Magnitude
@@ -5004,12 +4790,15 @@ local function recordTargetSwing(t, kind)
 			PL.theirSwingAt = t
 			pr.swingRange = pr.swingRange and ema(pr.swingRange, sd, 0.25) or sd
 			if gap < 3 then pr.swingGap = pr.swingGap and ema(pr.swingGap, gap, 0.3) or gap end
+			-- airborne swings (jump-attackers)
 			pr.jumpSwing = ema(pr.jumpSwing, (tHum and tHum.FloorMaterial == Enum.Material.Air) and 1 or 0, 0.25)
+			-- whoever swings first in a fight decides "firstStrike"
 			if fight.engagedAt and not fight.decided then
 				fight.decided = true
 				pr.engagements += 1
 				pr.firstStrike = ema(pr.firstStrike, fight.ourFirstSwingAt and 0 or 1, 0.3)
 			end
+			-- they swung back within a second of being hit
 			if fight.hitAt and not fight.countered and t - fight.hitAt < 0.9 then
 				fight.countered = true
 				pr.counterRate = ema(pr.counterRate, 1, 0.3)
@@ -5027,77 +4816,57 @@ end
 local function watchTool(tool)
 	if not tool:IsA("Tool") then return end
 	local equippedAt = time()
-	local lastAnimAt = -100
-	local function mark(kind)
-		if time() - equippedAt > 0.35 then
+	local function mark()
+		if time() - equippedAt > 0.4 then -- ignore equip-time grip changes
 			local t = time()
-			recordTargetSwing(t, kind)
+			recordTargetSwing(t)
 			lastTargetSwing = t
 		end
 	end
 	table.insert(swingConns, tool.ChildAdded:Connect(function(child)
-		if child.Name == "toolanim" then
-			lastAnimAt = time()
-			local v = (child:IsA("StringValue") and child.Value == "Lunge") and "Lunge" or "Slash"
-			mark(v)
-		end
+		if child.Name == "toolanim" then mark() end
 	end))
-	local function onGrip()
-		if time() - lastAnimAt < 0.15 then return end
-		local kind = (tool.GripUp.Z < -0.45) and "Lunge" or "Slash"
-		mark(kind)
-	end
-	table.insert(swingConns, tool:GetPropertyChangedSignal("GripForward"):Connect(onGrip))
-	table.insert(swingConns, tool:GetPropertyChangedSignal("GripUp"):Connect(onGrip))
+	table.insert(swingConns, tool:GetPropertyChangedSignal("GripForward"):Connect(mark))
+	table.insert(swingConns, tool:GetPropertyChangedSignal("GripUp"):Connect(mark))
 end
 
 function watchTargetSwings(char)
 	clearSwingWatch()
 	lastTargetSwing = -100
 	lastCountedSwing = -100
-	X.enemySword = { state = "Idle", since = -100, activeUntil = -100, recoverUntil = -100 }
 	if not char then return end
 	for _, c in ipairs(char:GetChildren()) do watchTool(c) end
 	table.insert(swingConns, char.ChildAdded:Connect(watchTool))
 end
 
 function targetSwinging()
-	return time() - lastTargetSwing < 0.18
+	return time() - lastTargetSwing < 0.15
 end
 end
 
 local function updateStrafe(now)
 	local rs = X.rearSign or 1
-	-- Weak-side advantage: opponent's sword is in their right hand, so their left shoulder is safer to angle-cut
-	local weakSide = rs
-	if tHrp and tHrp.Parent and hrp and hrp.Parent then
-		local toT = flat(tHrp.Position - hrp.Position)
-		if toT.Magnitude > 0.5 then
-			local rightVec = toT.Unit:Cross(UP)
-			local theirLeft = -flat(tHrp.CFrame.RightVector)
-			if theirLeft.Magnitude > 0.1 then
-				weakSide = rightVec:Dot(theirLeft.Unit) >= 0 and 1 or -1
-			end
-		end
-	end
+	-- they dodge a known way, and we just watched them dodge one of our swings: cut off that side
 	if profile and X.dodgeSeenAt and now - X.dodgeSeenAt < 2 and profile.dodgesOurs > 0.5 and math.abs(profile.dodgeBias) > 0.25
 		and X.dodgeSeenAt ~= X.dodgeUsedAt then
 		X.dodgeUsedAt = X.dodgeSeenAt
 		strafeSign = profile.dodgeBias > 0 and 1 or -1
-		strafeFlipAt = now + rand(0.9, 1.8)
+		strafeFlipAt = now + rand(1.0, 2.2)
 	elseif PL.mirror and profile and profile.flipInterval and profile.flips >= 4 and now >= strafeFlipAt then
+		-- copying: change direction on their beat, not on our own random timer
 		if math.abs(profile.dodgeBias or 0) > 0.25 and math.random() < 0.6 then
-			strafeSign = profile.dodgeBias > 0 and 1 or -1
+			strafeSign = profile.dodgeBias > 0 and 1 or -1 -- cut off the side they dodge toward
 		else
 			strafeSign = -strafeSign
 		end
-		strafeFlipAt = now + math.clamp(profile.flipInterval, 0.4, 2.2)
+		strafeFlipAt = now + math.clamp(profile.flipInterval, 0.4, 2.5)
 	elseif now >= strafeFlipAt then
-		-- 65% bias toward their weak left side / back, 35% mixup to stay unpredictable
-		local pref = math.random() < 0.55 and weakSide or rs
-		strafeSign = math.random() < 0.78 and pref or -pref
-		strafeFlipAt = now + rand(0.75, 1.65)
+		-- mostly circle toward THEIR back (so flanks and backstabs arrive from behind); sometimes the other side,
+		-- so the bot isn't predictable
+		if math.random() < 0.8 then strafeSign = rs else strafeSign = math.random() < 0.5 and 1 or -1 end
+		strafeFlipAt = now + rand(1.0, 2.2)
 	elseif rs ~= X.lastRs then
+		-- they turned around: follow their back to the new side right away instead of waiting for the timer
 		strafeSign = rs
 	end
 	X.lastRs = rs
@@ -5205,7 +4974,7 @@ function setTarget(p) -- assigns the forward-declared local above
 			-- one listener per humanoid, kept across target switches (switching targets mid-fight used to lose the kill)
 			local victim = tHum
 			X.deathWatched[victim] = true
-			table.insert(X.conns, victim.Died:Connect(function()
+			victim.Died:Connect(function()
 				local now2 = time()
 				if enabled and not X.selfReset and hrp and now2 - (X.nearAt[victim] or -100) < 6 then
 					if credited[victim] then return end
@@ -5231,7 +5000,7 @@ function setTarget(p) -- assigns the forward-declared local above
 						dlog("assist (not my kill): " .. p.Name .. " - " .. why)
 					end
 				end
-			end))
+			end)
 		end
 	else
 		tChar, tHum, tHrp, profile = nil, nil, nil, nil
@@ -5334,7 +5103,7 @@ local function bindCharacter(char)
 	hrp = char:WaitForChild("HumanoidRootPart")
 	nav.prev, nav.gpos, nav.vel = nil, nil, Vector3.zero
 	lastHealth = humanoid.Health
-	table.insert(X.conns, humanoid.Died:Connect(function()
+	humanoid.Died:Connect(function()
 		if X.selfReset then return end -- our own flung reset: not a death in a fight
 		do -- death report: what the last seconds looked like (for tuning)
 			local trace = {}
@@ -5361,14 +5130,14 @@ local function bindCharacter(char)
 			X.chat.onLoss(profile, target.Name)
 			dlog("died to " .. target.Name)
 		end
-	end))
-	table.insert(X.conns, humanoid.HealthChanged:Connect(function(h)
+	end)
+	humanoid.HealthChanged:Connect(function(h)
 		if h < lastHealth then lastHurt = time() end
 		X.hpTrace = X.hpTrace or {}
 		table.insert(X.hpTrace, { t = time(), h = h })
 		while #X.hpTrace > 0 and time() - X.hpTrace[1].t > 3 do table.remove(X.hpTrace, 1) end
 		lastHealth = h
-	end))
+	end)
 	retreating = false
 	setTarget(nil)
 	refreshFilter()
@@ -6056,76 +5825,56 @@ local function step(dt)
 				X.stats.ganks += 1
 			end
 		elseif mode == "Committing" then
-			local myActiveLunge = now < (X.mySword and X.mySword.lungeUntil or -100)
-			local maxSw = cautious and 1 or (myActiveLunge and (PL.cur.commitSwings + 1) or PL.cur.commitSwings)
-			if now > modeUntil or swings >= maxSw then
-				mode, modeUntil = "Circling", now + rand(0.65, 1.35) * circleScale
+			if now > modeUntil or swings >= (cautious and 1 or PL.cur.commitSwings) then -- cautious: one clean hit, then back out
+				mode, modeUntil = "Circling", now + rand(1.0, 2.0) * circleScale
 			end
 		elseif mode == "Circling" then
+			-- clanker's charge rules: they run away from us -> chase them; they come straight at us -> counter-charge,
+			-- stepping off the side their sword arm swings from
 			local spd = tVel.Magnitude
 			local fleeing = d < 10 and spd > 4 and tVel:Dot(fwd) > 0.55 * spd
 			local coming = d < 8 and spd > 4 and -tVel:Dot(fwd) > 0.7 * spd
-			local enemyPhase, enemyRem = X.enemySwordPhase(now)
 			if coming then
 				local armSide = flat(tHrp.CFrame:VectorToWorldSpace(Vector3.new(1.5, 0, -1.2))):Dot(right)
 				X.counterSide = armSide > 0 and -1 or 1
 				X.counterUntil = now + 0.6
 			end
+			-- clanker's "non-moving target": if they're standing still, stop orbiting and go in
 			if spd < 1 then X.stillSince = X.stillSince or now else X.stillSince = nil end
-			local standing = X.stillSince ~= nil and now - X.stillSince > 0.45 and d < 12
+			local standing = X.stillSince ~= nil and now - X.stillSince > 0.6 and d < 12
+			-- ORBIT: they're circling us, so circling back just keeps the standoff going. Cut in after a short while.
 			local orbiting = profile.orbit > 0.5 and math.abs(profile.orbitSpin) > 0.5
 			if orbiting then
-				modeUntil = math.min(modeUntil, now + 0.65)
+				modeUntil = math.min(modeUntil, now + 0.8)
 				if not profile.orbitLogged then
 					profile.orbitLogged = true
 					dlog("orbit: " .. target.Name .. " is circling me - cutting in")
 				end
 			end
-			-- Pro counter-window: opponent's swing just entered recovery -> burst in immediately
-			if enemyPhase == "Recovery" and d < 9.5 and not cautious then
-				punishFrom, punishUntil = now, now + math.max(enemyRem, 0.25) + 0.2
-				mode, modeUntil, swings = "Committing", punishUntil + 0.2, 0
-			elseif now > modeUntil or finisher or fleeing or coming or standing or (CONFIG.Tryhard and (profile.trade or 0) > 0.1 and profile.recW >= profile.recL and d < 6.2) then
-				mode, modeUntil, swings = "Committing", now + 1.6, 0
-			end
+			if now > modeUntil or finisher or fleeing or coming or standing or (CONFIG.Tryhard and (profile.trade or 0) > 0.15 and profile.recW > profile.recL and d < 6) then mode, modeUntil, swings = "Committing", now + 1.8, 0 end
 		else
-			mode, modeUntil = "Circling", now + rand(0.5, 1.0) * circleScale
+			mode, modeUntil = "Circling", now + rand(0.6, 1.2) * circleScale
 		end
 
+		-- CLOSE-RANGE CHARGE (clanker's idea): short timed bursts that close the last few studs. It never covers a dodge,
+		-- a punish, a feint or a retreat: those run after this and override the movement, and any of them ends the burst.
 		if X.chargeUntil and (now >= X.chargeUntil or dodging or punishing or targetSwinging() or d > 10 or not targetArmed
 			or tHum.FloorMaterial == Enum.Material.Air or retreating or feintOn) then
 			X.chargeUntil = nil
-			X.chargeReadyAt = now + rand(3.5, 6.0)
+			X.chargeReadyAt = now + rand(4, 7) -- next burst comes a few seconds later, never back to back
 		end
 		if not X.chargeUntil and now >= (X.chargeReadyAt or 0) and inCombat and not dodging and not punishing and not retreating
 			and not feintOn and not cautious and d > CONFIG.AttackRange and d <= 10 and facingUs > -0.2
-			and tHum.FloorMaterial ~= Enum.Material.Air and tHum.Health > 0 and humanoid.Health / math.max(humanoid.MaxHealth, 1) > 0.45 then
+			and tHum.FloorMaterial ~= Enum.Material.Air and tHum.Health > 0 and humanoid.Health / math.max(humanoid.MaxHealth, 1) > 0.5 then
 			X.chargeUntil = now + 0.9
 			dlog("close-range charge")
 		end
 		if X.chargeUntil and mode ~= "Flanking" and mode ~= "Backstab" and mode ~= "Lurking" then
 			mode, modeUntil = "Committing", math.max(modeUntil, X.chargeUntil)
 		end
-
-		-- Secondary threat avoidance: keep primary target between us and any third-party attacker
-		local threatPush = Vector3.zero
-		do
-			for _, q in ipairs(Players:GetPlayers()) do
-				if q ~= player and q ~= target and q.Character then
-					local qr = q.Character:FindFirstChild("HumanoidRootPart")
-					local qh = q.Character:FindFirstChildOfClass("Humanoid")
-					if qr and qh and qh.Health > 0 and hasSword(q) then
-						local qv = flat(pos - qr.Position)
-						local qd = qv.Magnitude
-						if qd > 0.5 and qd < 14 then
-							threatPush += qv.Unit * ((14 - qd) / 14)
-						end
-					end
-				end
-			end
-		end
-
 		if mode == "Flanking" then
+			-- run at a spot just behind them, and jump once that spot is about one jump-length away, lined up on it.
+			-- (The old rule jumped at a fixed distance to THEM, so a sidestep mid-run landed the bot in front.)
 			local toLand = flat((pred - tLook * 2.8) - pos)
 			moveDir = unitOr(toLand, fwd)
 			local _, reach = jumpStats()
@@ -6140,49 +5889,35 @@ local function step(dt)
 			local v = flat(spot - pos)
 			moveDir = v.Magnitude > 1 and v.Unit or fwd * 0.2
 		elseif mode == "Lurking" then
+			-- hover just outside their fight, circling slowly and watching
 			local fc = math.clamp((d - CONFIG.GankLurkRange) * 0.6, -0.5, 0.8)
 			moveDir = fwd * fc + right * strafeSign * 0.35
 		elseif mode == "Committing" then
-			local enemyPhase = X.enemySwordPhase(now)
-			local idealDist = (enemyPhase == "Lunge" and targetArmed and not punishing) and 3.8 or 2.45
-			local fc = math.clamp((d - idealDist) * 1.6, -0.45, 1)
-			if punishing then fc = math.max(fc, 0.7) end
-			if profile.ourSwings >= 3 and profile.dodgeBack > 0.5 then fc = math.max(fc, 0.55) end
+			local fc = math.clamp((d - 2.4) * 1.5, -0.3, 1) -- close in tight before/while swinging (continuous, no threshold jitter)
+			if punishing then fc = math.max(fc, 0.6) end -- rush in while they recover from their swing
+			if profile.ourSwings >= 3 and profile.dodgeBack > 0.5 then fc = math.max(fc, 0.5) end -- they backstep: follow through
 			local cut = 0
 			if profile.ourSwings >= 3 and profile.dodgesOurs > 0.55 and math.abs(profile.dodgeBias) > 0.25 then
-				cut = profile.dodgeBias > 0 and 1 or -1
-			elseif enemyPhase == "Lunge" or enemyPhase == "Slash" then
-				-- Angle off their right sword arm toward their weak left shoulder
-				local theirLeft = -flat(tHrp.CFrame.RightVector)
-				if theirLeft.Magnitude > 0.1 then
-					cut = right:Dot(theirLeft.Unit) >= 0 and 1 or -1
-				end
+				cut = profile.dodgeBias > 0 and 1 or -1 -- step toward the side they like to dodge to
 			end
-			if now < (X.counterUntil or 0) then cut = X.counterSide or cut end
-			moveDir = fwd * fc + right * (cut ~= 0 and cut * 0.58 or strafeSign * 0.42)
-		else -- Circling / Pro Tip-Spacing
-			local enemyPhase = X.enemySwordPhase(now)
-			local maxRing = math.max(CONFIG.AttackRange + (CONFIG.TipSpacing and 0.45 or -0.2), 3.2)
-			local ringR = CONFIG.TipSpacing and 4.45 or 3.5
-			if enemyPhase == "Lunge" and targetArmed then
-				ringR = 5.05 -- stay just outside their active lunge tip so they whiff
-			elseif profile.theirSwings >= 3 and profile.swingRange then
-				ringR = math.clamp(profile.swingRange + 0.75, 3.4, maxRing)
-			end
-			ringR = math.clamp(ringR + (cautious and 0.35 or 0), 3.2, 5.2)
-			local fc = math.clamp((d - ringR) * 1.35, -0.55, 0.9)
-			if profile.rush > 0.6 and enemyPhase == "Idle" then fc = math.min(fc, 0.15) end
-			local side = 0.92 * (1 - math.clamp(fc, 0, 0.75))
+			if now < (X.counterUntil or 0) then cut = X.counterSide or cut end -- counter-charge: step off their sword side
+			moveDir = fwd * fc + right * (cut ~= 0 and cut * 0.5 or strafeSign * 0.35)
+		else -- Circling
+			-- hover just outside THEIR swing reach but inside ours
+			local maxRing = math.max(CONFIG.AttackRange - 0.3, 3.0)
+			local ringR = 3.4
+			if profile.theirSwings >= 3 and profile.swingRange then ringR = profile.swingRange + 0.7 end
+			ringR = math.clamp(ringR + (cautious and 0.4 or 0), 3.0, maxRing)
+			local fc = math.clamp((d - ringR) * 1.2, -0.4, 0.9)
+			if profile.rush > 0.6 then fc = math.min(fc, 0.1) end -- they walk into us: hold ground and hit first
+			-- orbiting at speed drifts outward (the old orbit sat ~5 studs out, beyond sword reach):
+			-- the further outside the ring we are, the less we strafe and the more we close in
+			local side = 0.9 * (1 - math.clamp(fc, 0, 0.8))
 			moveDir = fwd * fc + right * strafeSign * side
 		end
 
-		if threatPush.Magnitude > 0.1 and moveDir.Magnitude > 0.05 then
-			local latPush = right * threatPush:Dot(right)
-			moveDir = unitOr(moveDir + latPush * 0.65, moveDir)
-		end
-
 		if dodging then
-			moveDir = right * dodgeSign + (-fwd) * 0.35
+			moveDir = right * dodgeSign + (-fwd) * 0.3
 			if dodgeJump then wantJump = true dodgeJump = false end
 		end
 	end
@@ -6195,9 +5930,10 @@ local function step(dt)
 		local airNow = tHum.FloorMaterial == Enum.Material.Air
 		local grew = flat(tPos - pos).Magnitude - watchDist
 		local hit = tHum.Health < watchHealth - 0.5
-		local change = lat - watchLat0
+		local change = lat - watchLat0 -- change in sideways speed = a reaction, not just their usual strafing
 		local dodgedIt = (not hit) and (math.abs(change) > 8 or (airNow and not watchAir0) or (grew > 2.5 and pr.retreat < 0.6))
 		pr.ourSwings += 1
+		-- outcome learning: did this tactic land, and from how far out?
 		do
 			local name = X.wTactic or "?"
 			local t = pr.tact[name]
@@ -6219,11 +5955,12 @@ local function step(dt)
 		pr.dodgeHop = ema(pr.dodgeHop, (not hit and airNow and not watchAir0) and 1 or 0, lr)
 		if dodgedIt and math.abs(change) > 8 then
 			pr.dodgeBias = ema(pr.dodgeBias, change > 0 and 1 or -1, 0.3)
-			X.dodgeSeenAt = now
+			X.dodgeSeenAt = now -- they really dodged a swing just now (this is what the dodge-side bias keys off)
 		end
 	end
 
-	-- SCRIPTED MOVES (sign bugs fixed: +Dot(fwd) = moving away, -Dot(fwd) = charging toward us)
+	-- SCRIPTED MOVES: short manoeuvres started only in the right situation (lunge a fleeing player, stalk an idle one,
+	-- hop back out of an incoming swing, bait a swing). Each one overrides movement while it runs.
 	do
 		local mv = X.mv
 		local hop = X.hop
@@ -6235,23 +5972,24 @@ local function step(dt)
 				mv.ready[name] = now + cool
 				dlog("move: " .. name)
 			end
-			local fleeing = tVel:Dot(fwd) > 3.2
-			local rushingIn = -tVel:Dot(fwd) > 4.2
-			if not inCombat and tool and fleeing and d > 5.5 and d < 10.5 and math.random() < 0.55 * (sm.lunge or 1) then
-				start("Lunge", 0.8, 2.8)
+			local fleeing = tVel:Dot(fwd) < -3
+			if not inCombat and tool and fleeing and d > 5.5 and d < 10 and math.random() < 0.5 * (sm.lunge or 1) then
+				start("Lunge", 0.8, 3)
 			elseif not inCombat and profile.idle > 0.5 and d > 6 and d < 16 and math.random() < 0.2 * (sm.stalk or 1) then
 				start("Stalk", 2.5, 4)
 			elseif inCombat and targetSwinging() and d > 2 and d < CONFIG.AttackRange + 1.5 and not dodging
 				and math.random() < CONFIG.DodgeChance * 0.65 then
-				start("Backhop", 0.4, 1.4)
-			elseif inCombat and not dodging and d > 2 and d < 3.6 and rushingIn and math.random() < 0.28 then
-				start("Backhop", 0.4, 1.1)
-			elseif inCombat and not targetSwinging() and not dodging and d > 2.8 and d < CONFIG.AttackRange + 1
-				and math.random() < 0.16 * (sm.juke or 1) then
-				start("Juke", 0.28, 0.85)
+				start("Backhop", 0.45, 1.5)
+			elseif inCombat and not dodging and d > 2 and d < 3.5 and tVel:Dot(fwd) > 4 and math.random() < 0.25 then
+				-- they're charging into us from close range: hop back out before they can swing
+				start("Backhop", 0.45, 1.1)
+			elseif inCombat and not targetSwinging() and not dodging and d > 3 and d < CONFIG.AttackRange + 1
+				and math.random() < 0.12 * (sm.juke or 1) then
+				-- sudden direction change: a quick sidestep the opposite way to whatever we were doing
+				start("Juke", 0.3, 0.9)
 				X.mv.jukeSign = -strafeSign
-			elseif inCombat and mode == "Circling" and d > 3.4 and d < 5.2 and math.random() < 0.08 then
-				start("Bait", 0.3, 2.4)
+			elseif inCombat and mode == "Circling" and d > 3 and d < 5 and math.random() < 0.08 then
+				start("Bait", 0.35, 2.5)
 			end
 		end
 		if mv.name then
@@ -6261,44 +5999,44 @@ local function step(dt)
 				moveDir = fwd
 				if d <= 5.5 and not mv.lunged and tool then
 					mv.lunged = true
-					X.proSwing(tool, true, now)
+					X.lunge(tool)
 				end
 				mode = "Lunging"
 			elseif name == "Stalk" then
-				moveDir = fwd * 0.55
-				if d <= 6 then mv.untilT = now end
+				moveDir = fwd * 0.5
+				if d <= 6 then mv.untilT = now end -- close enough: stop stalking
 				mode = "Stalking"
 			elseif name == "Backhop" then
-				moveDir = -fwd + right * strafeSign * 0.35
+				moveDir = -fwd
 				if not mv.jumped then
 					wantJump, mv.jumped = true, true
 				end
 				mode = "Backhopping"
 			elseif name == "Bait" then
-				moveDir = -fwd * 0.25 + right * strafeSign * 0.35
+				moveDir = Vector3.zero
 				mode = "Baiting"
 			elseif name == "Juke" then
-				moveDir = right * (mv.jukeSign or 1) + fwd * 0.25
+				moveDir = right * (mv.jukeSign or 1) + fwd * 0.2
 				mode = "Juking"
 			end
 		end
 	end
 
-	-- HOP-IN MOVE: from mid range, jump at them and strike on the way down
+	-- HOP-IN MOVE: from mid range, jump at them and strike on the way down (overrides movement while it runs)
 	do
 		local hop = X.hop
 		local grounded = humanoid.FloorMaterial ~= Enum.Material.Air
 		if not hop.active then
-			local hopChance = CONFIG.Tryhard and 0.22 or 0.10
+			local hopChance = CONFIG.Tryhard and 0.25 or 0.12
 			if inCombat and not dodging and not punishing and grounded and mode == "Circling"
-				and d > 4.6 and d < 7.5 and now >= hop.readyAt and math.random() < hopChance and hasSafeGround(pred) then
+				and d > 4.5 and d < 7.5 and now >= hop.readyAt and math.random() < hopChance and hasSafeGround(pred) then
 				hop.active, hop.untilT, hop.jumped, hop.jumpAt = true, now + 1.2, false, 0
-				hop.readyAt = now + 3.8
+				hop.readyAt = now + 3.5
 				dlog("hop: jumping in")
 			end
 		end
 		if hop.active then
-			if not hop.jumped and d <= 5.6 then
+			if not hop.jumped and d <= 5.5 then
 				wantJump, hop.jumped, hop.jumpAt = true, true, now
 			end
 			moveDir = unitOr(flat(pred - pos), fwd)
@@ -6307,60 +6045,63 @@ local function step(dt)
 			local landed = hop.jumped and grounded and now - hop.jumpAt > 0.15
 			if now > hop.untilT or d < 2.2 or landed then
 				hop.active = false
-				if d < CONFIG.AttackRange + 1.2 then
-					mode, modeUntil, swings = "Committing", now + 1.0, 0
+				if d < CONFIG.AttackRange + 1 then
+					mode, modeUntil, swings = "Committing", now + 1.0, 0 -- follow the hop with a strike
 				end
 			end
 		end
 	end
 
-	-- attack (readiness-aware ClassicSword Slash & 30-dmg Lunge)
+	-- attack
 	if tool and tHum then
+		-- latency: what we see is old and our swing lands late, so judge the hit at where they'll be (about one round trip on)
 		local delta = (tPos + flat(tVel) * math.min(lag * 2, 1.2)) - pos
 		local fd = flat(delta).Magnitude
 		local ang = math.deg(math.acos(math.clamp(flat(hrp.CFrame.LookVector).Unit:Dot(unitOr(flat(delta), fwd)), -1, 1)))
 		local tAir = tHum.FloorMaterial == Enum.Material.Air
 		local jumper = profile.jumpRate > 0.35
+		-- learned: bunny-hoppers only get hit on the low part of their arc
 		local maxDy = (jumper and tAir) and 2.5 or 4.5
+		-- reach stretches while they close on us: our swing lands about one round trip late, so they'll be a little nearer by then
 		local closeNow = -flat(tVel):Dot(unitOr(flat(delta), fwd))
 		local pingReach = closeNow > 0 and math.min(closeNow * lag, 1.5) or 0
-		local canHit = fd <= X.reach(profile) + pingReach and math.abs(delta.Y) <= maxDy and (ang <= CONFIG.AttackAngle or fd <= CONFIG.AttackRange - 0.5) and clearShot(pos, tPos)
+		local canHit = fd <= X.reach(profile) + pingReach and math.abs(delta.Y) <= maxDy and (ang <= CONFIG.AttackAngle or fd <= CONFIG.AttackRange - 0.6) and clearShot(pos, tPos)
+		-- learned: they hop to dodge, so don't swing at them while they're up in the air - hit them on the landing
 		if profile.ourSwings >= 3 and profile.dodgeHop > 0.5 and tAir and delta.Y > 1.5 then canHit = false end
+		-- once a swing is lined up, don't lose it the instant they step a little out of range/angle
+		-- latency-aware: if they're closing fast and will be in reach by the time our swing lands, start it now
 		local closing = -flat(tVel):Dot(unitOr(flat(delta), fwd))
 		local soon = closing > 2 and ang <= CONFIG.AttackAngle + 20 and math.abs(delta.Y) <= maxDy
 			and fd - closing * (ownPing + 0.1) <= X.reach(profile)
 		local almost = attackArmedAt ~= nil and fd <= CONFIG.AttackRange + 1
 			and math.abs(delta.Y) <= maxDy + 1 and ang <= CONFIG.AttackAngle + 20
+		-- copying: they just swung and whiffed or landed; we answer immediately while they recover
 		if PL.mirror and canHit and now - PL.theirSwingAt < 0.5 and not attackArmedAt then attackArmedAt = now end
-		local toolReady = tool.Enabled ~= false
 		if (canHit or almost or soon) and not dodging then
 			if not attackArmedAt then
-				local reactScale = (profile.ourSwings >= 3 and profile.dodgesOurs < 0.3) and 0.5 or 1
+				local reactScale = (profile.ourSwings >= 3 and profile.dodgesOurs < 0.3) and 0.5 or 1 -- they never dodge: don't hesitate
 				if CONFIG.Tryhard then reactScale *= CONFIG.TryhardReactionScale end
 				attackArmedAt = now + ((punishing or (CONFIG.Gank and G.on and facingUs < 0.3) or (jumper and not tAir)) and 0 or rand(CONFIG.ReactionMin, CONFIG.ReactionMax) * reactScale)
 			end
-			if toolReady and now >= attackArmedAt and now >= nextAttackAt and (canHit or soon) and not feintOn then
-				local wantLunge = CONFIG.AutoLunge and (CONFIG.ComboLunge or punishing or finisher or (CONFIG.LungeBeyond and fd > CONFIG.LungeBeyond))
-				X.proSwing(tool, wantLunge, now)
-				X.wiggleStart, X.wiggleUntil = now, now + (wantLunge and 0.52 or 0.32)
-				if CONFIG.HitAndRun and not feintOn then
-					X.hitRunFrom = wantLunge and (now + 0.44) or (now + 0.18)
-					X.hitRunUntil = X.hitRunFrom + CONFIG.HitAndRunTime
-				end
+			if now >= attackArmedAt and now >= nextAttackAt and (canHit or soon) and not feintOn then -- the grace zone only keeps the timer alive; we swing in reach, or just before it
+				X.swing(tool)
+				X.wiggleStart, X.wiggleUntil = now, now + 0.4 -- sway side to side for the swing, so a small aim error still connects
+				if CONFIG.HitAndRun and not feintOn then X.hitRunUntil = now + CONFIG.HitAndRunTime end
 				X.stats.swings += 1
 				X.touchAssist(tool, tChar)
-				nextAttackAt = now + CONFIG.AttackCooldown + math.random() * 0.08
+				if CONFIG.ComboLunge or (CONFIG.LungeBeyond and fd > CONFIG.LungeBeyond) then task.delay(0.15, function() if tool.Parent == character then X.lunge(tool) end end) end
+				nextAttackAt = now + CONFIG.AttackCooldown + math.random() * 0.12
 				swings += 1
 				fight.ourSwingAt = now
 				X.immune.swings += 1
 				if not fight.ourFirstSwingAt then fight.ourFirstSwingAt = now end
-				if fight.engagedAt and not fight.decided then
+				if fight.engagedAt and not fight.decided then -- we swung first this fight
 					fight.decided = true
 					profile.engagements += 1
 					profile.firstStrike = ema(profile.firstStrike, 0, 0.3)
 				end
 				watchEnd, watchRight, watchHealth, watchDist = now + 0.45, right, tHum.Health, fd
-				X.wTactic, X.wFd = punishing and "Punish" or mode, fd
+				X.wTactic, X.wFd = punishing and "Punish" or mode, fd -- which tactic this swing came from
 				watchLat0, watchAir0 = tVel:Dot(right), tAir
 			end
 		else
@@ -6368,7 +6109,7 @@ local function step(dt)
 		end
 	end
 
-	-- anti-stuck
+	-- anti-stuck (judged by the edge-safe direction, so standing at a ledge isn't "stuck")
 	local safeNow = safeDir(moveDir, true)
 	if now >= nextStuckCheck then
 		nextStuckCheck = now + 0.6
@@ -6378,10 +6119,11 @@ local function step(dt)
 			stuckStrikes += 1
 			if stuckStrikes >= 2 then
 				stuckStrikes = 0
-				if not X.narrowAt(hrp.Position, safeNow) then tryJump(now, safeNow) end
-				local hadRoute = wps ~= nil
+				if not X.narrowAt(hrp.Position, safeNow) then tryJump(now, safeNow) end -- on a narrow floor a hop drops us off: re-route
+				local hadRoute = wps ~= nil -- the route we were following (checked before it's thrown away)
 				wps, lastPath = nil, 0
 				if hadRoute or mode == "Chasing" then
+					-- while pathfinding: just re-path + hop. The random 90-degree side-step made the bot twist around in place
 					dlog("stuck: re-pathing")
 				else
 					sideStepUntil, sideStepSign = now + 0.5, freeSide(moveDir)
@@ -6398,38 +6140,38 @@ local function step(dt)
 		moveDir = rotY(moveDir, math.rad(90) * sideStepSign)
 	end
 
-	-- Post-lunge hit-and-run disengage (only AFTER active lunge frames complete!)
+	-- MOVES (only when not dodging, leaping or feinting)
 	if not dodging and not leap and not feintOn then
-		if CONFIG.HitAndRun and X.hitRunUntil and now >= (X.hitRunFrom or 0) and now < X.hitRunUntil and d < CONFIG.AttackRange + 2.5 then
-			moveDir = -fwd * 0.85 + right * strafeSign * 0.45
+		if CONFIG.HitAndRun and X.hitRunUntil and now < X.hitRunUntil and d < CONFIG.AttackRange + 2.5 then
+			moveDir = -fwd * 0.9 -- poke and step out: their swing finds air
 		elseif CONFIG.GuardHold and mode == "Circling" and d > 3.5 and d < 6.5
 			and -flat(tVel):Dot(fwd) > 2.5 and facingUs > 0.3 then
-			moveDir = right * strafeSign * 0.8
+			moveDir = Vector3.zero -- they're rushing in and facing us: stand still, our swing is ready when they arrive
 		end
 	end
 
-	-- apply
+	-- apply (steering is eased so it doesn't twitch; dodges and leaps stay instant)
 	if moveDir.Magnitude < 0.01 or dodging or leap then
 		smoothDir = moveDir
 	else
 		if mode == "Chasing" then
 			smoothDir = steerToward(smoothDir, moveDir, math.rad(CONFIG.ChaseTurnRate) * dt)
 		else
-			smoothDir = smoothDir:Lerp(moveDir, math.clamp(dt * 12, 0, 1))
+			smoothDir = smoothDir:Lerp(moveDir, math.clamp(dt * 10, 0, 1))
 		end
 		moveDir = smoothDir
 	end
-	local wiggling = CONFIG.LungeWiggle and now < (X.wiggleUntil or 0) and not dodging and not leap and not feintOn
+	local wiggling = now < (X.wiggleUntil or 0) and not dodging and not leap and not feintOn
 	local preSafe = moveDir
 	moveDir = safeDir(moveDir)
 	local altered = preSafe.Magnitude > 0.05 and (moveDir.Magnitude < 0.05 or angleBetween(preSafe, moveDir) > 20)
 	local cause = dodging and "dodge" or (now < sideStepUntil and "stuck side-step")
 		or (altered and "ledge/fake-floor avoidance") or (mode == "Chasing" and (directOK and "straight chase" or "path following")) or tostring(mode)
+	-- swing wiggle: while a swing is out, step side to side and a little forward (so a small aim error still connects).
+	-- Applied after the edge check; if a ledge blocks it, the bot says so in the Debug log instead of silently not moving.
 	if wiggling then
-		local myActiveLunge = now < (X.mySword and X.mySword.lungeUntil or -100)
-		local freq = myActiveLunge and 0.11 or 0.14
-		local sgn = (math.floor((now - (X.wiggleStart or now)) / freq) % 2 == 0) and 1 or -1
-		local w = safeDir(right * sgn * 0.9 + fwd * (myActiveLunge and 0.5 or 0.3))
+		local sgn = (math.floor((now - (X.wiggleStart or now)) / 0.15) % 2 == 0) and 1 or -1
+		local w = safeDir(right * sgn * 0.9 + fwd * 0.35)
 		if w.Magnitude > 0.2 then
 			moveDir = w
 			X.stats.wiggles += 1
@@ -6448,24 +6190,11 @@ local function step(dt)
 		facing = false
 	end
 
-	-- Blade-aligned aim point (compensates right-arm offset + active lunge yaw sweep)
-	local bladeAim = aim
-	if facing and right then
-		local offset = (CONFIG.BladeAlignOffset or 0.85) * math.clamp(1.1 - d * 0.08, 0.25, 1)
-		local sweep = (now < (X.mySword and X.mySword.lungeUntil or -100)) and (math.sin((now - fight.ourSwingAt) * 16) * 0.55) or 0
-		bladeAim = aim - right * (offset - sweep)
-	end
-
 	if facing then
+		humanoid.AutoRotate = false
+		-- don't whip around while hopping over the target: hold our heading until we've landed behind them
 		local passing = (mode == "Flanking" and humanoid.FloorMaterial == Enum.Material.Air)
-		-- Skip CFrame rotation if moveDir already naturally aligns us within 10 deg of bladeAim
-		local naturalAligned = moveDir.Magnitude > 0.5 and angleBetween(moveDir, bladeAim - pos) < 10
-		if naturalAligned and not passing then
-			humanoid.AutoRotate = true
-		else
-			humanoid.AutoRotate = false
-			if not passing then turnToward(bladeAim, dt) end
-		end
+		if not passing then turnToward(tPos, dt) end
 	else
 		humanoid.AutoRotate = true
 	end
@@ -6480,10 +6209,12 @@ end
 ----------------------------------------------------------------------
 -- WIRING
 ----------------------------------------------------------------------
-X.mySword = { swingUntil = -100, lungeUntil = -100 }
+-- ===== swings =====
+-- (the old mouse1click fallback was removed: it crashed the game)
 
+-- Lunge (the quick second click)
 function X.lunge(tool)
-	if tool and tool.Parent == character then tool:Activate() end
+	tool:Activate()
 end
 
 function X.swing(tool)
@@ -6491,44 +6222,31 @@ function X.swing(tool)
 	X.stats.activates += 1
 end
 
-function X.proSwing(tool, wantLunge, now)
-	if not (tool and tool.Parent == character) then return end
-	X.swing(tool)
-	X.mySword.swingUntil = now + 0.34
-	if wantLunge then
-		X.mySword.lungeUntil = now + 0.62
-		X.stats.lunges += 1
-		task.delay(rand(0.09, 0.14), function()
-			if not (X.alive and enabled and tool.Parent == character) then return end
-			tool:Activate()
-			X.stats.activates += 1
-		end)
-	end
-end
-
 X.lastAssist, X.assisting, X.assistErrors = 0, false, 0
 function X.touchAssist(tool, tChar)
 	if not (CONFIG.TouchAssist and firetouchinterest and tool and tChar) then return end
-	if X.assisting then return end
+	if X.assisting then return end -- one assist at a time: never stack touches
 	if math.random() > CONFIG.TouchAssistChance then return end
 	if time() - X.lastAssist < CONFIG.TouchAssistCooldown then return end
 	local handle = tool:FindFirstChild("Handle")
-	if not (handle and handle.CanTouch) then return end
+	if not handle then return end
 
+	-- lock + cooldown start NOW (before the delay), and everything the delayed part needs is captured here,
+	-- so a target change / respawn mid-delay can't make it touch the wrong thing
 	X.assisting, X.lastAssist = true, time()
 	local myHrp, theirHrp, theirHum = hrp, tHrp, tHum
 
 	task.delay(rand(CONFIG.TouchAssistDelay[1], CONFIG.TouchAssistDelay[2]), function()
-		if not X.alive then X.assisting = false return end
 		local ok = pcall(function()
+			-- only if the swing still plausibly connects: sword still held, target alive, still in reach
 			if tool.Parent ~= character or not (tChar.Parent and theirHum and theirHum.Health > 0 and theirHrp and theirHrp.Parent and myHrp and myHrp.Parent) then
 				X.stats.assistSkips += 1 X.assisting = false return
 			end
-			local dNow = flat(theirHrp.Position - myHrp.Position).Magnitude
-			if dNow > math.min(CONFIG.AttackRange, 4.4) or not clearShot(myHrp.Position, theirHrp.Position) then
+			if flat(theirHrp.Position - myHrp.Position).Magnitude > CONFIG.AttackRange + 0.5 then
 				X.stats.assistSkips += 1 X.assisting = false return
 			end
 			if not handle:IsDescendantOf(Workspace) then X.stats.assistSkips += 1 X.assisting = false return end
+			-- touch the body part closest to the blade, like a real hit would, not always the root part
 			local part, best = nil, math.huge
 			for _, p in ipairs(tChar:GetChildren()) do
 				if p:IsA("BasePart") and p.CanTouch then
@@ -6536,11 +6254,12 @@ function X.touchAssist(tool, tChar)
 					if pd < best then part, best = p, pd end
 				end
 			end
-			if not part or best > 4.6 then X.stats.assistSkips += 1 X.assisting = false return end
+			if not part or best > CONFIG.AttackRange + 1 then X.stats.assistSkips += 1 X.assisting = false return end
 
 			X.stats.assists += 1
 			firetouchinterest(handle, part, 0)
-			task.delay(rand(0.04, 0.08), function()
+			-- the matching "touch ended" ALWAYS runs, even if something changed meanwhile, so no touch is left open
+			task.delay(rand(0.04, 0.09), function()
 				pcall(firetouchinterest, handle, part, 1)
 				X.assisting = false
 			end)
@@ -6560,11 +6279,11 @@ end
 -- Debug log also feeds a plain-text buffer (for setclipboard) and the optional external console
 do
 	local baseLog = dlog
-	X.logBase = baseLog
+	X.logBase = baseLog -- the list-only logger (resume uses it so the clipboard buffer doesn't get each line twice)
 	dlog = function(msg)
 		table.insert(X.logBuf, string.format("[%.1f] %s", time(), msg))
 		while #X.logBuf > CONFIG.DebugMaxLines do table.remove(X.logBuf, 1) end
-		if CONFIG.ExecConsole and rconsoleprint then rconsoleprint("[ApexBlade] " .. msg .. "\n") end
+		if CONFIG.ExecConsole and rconsoleprint then rconsoleprint("[SwordBot] " .. msg .. "\n") end
 		X.uiCall(baseLog, msg)
 	end
 end
@@ -6575,7 +6294,6 @@ X.log = dlog
 local uiTimer = 0
 X.saveTimer = 0
 table.insert(X.conns, RunService.Heartbeat:Connect(function(dt)
-	if not X.alive then return end
 	if dt > 0 then
 		local f = 1 / dt
 		X.fps = X.fps + (f - X.fps) * 0.1
@@ -6604,8 +6322,7 @@ table.insert(X.conns, RunService.Heartbeat:Connect(function(dt)
 	end
 	X.uiCall(trackMode)
 	X.uiCall(X.chat.tick, time())
-	local enemyPhase = X.enemySwordPhase(time())
-	X.overlay(enabled, target, tHrp, mode, dist, enemyPhase == "Lunge" or enemyPhase == "Slash")
+	X.overlay(enabled, target, tHrp, mode, dist)
 	X.saveTimer += dt
 	if X.saveTimer >= CONFIG.AutosaveEvery then
 		X.saveTimer = 0
@@ -6621,6 +6338,7 @@ end))
 
 switch.MouseButton1Click:Connect(function() setEnabled(not enabled) end)
 
+-- copies the whole Debug log (used by both the Copy button and its keybind)
 function X.copyLog()
 	if not setclipboard then
 		dlog("copy log: setclipboard isn't available in this executor")
@@ -6631,17 +6349,16 @@ function X.copyLog()
 	return true
 end
 
-table.insert(X.conns, UserInputService.InputBegan:Connect(function(input, processed)
+UserInputService.InputBegan:Connect(function(input, processed)
 	if processed then return end
 	if input.KeyCode == CONFIG.Keybind then setEnabled(not enabled) end
 	if CONFIG.CopyLogKey and input.KeyCode == CONFIG.CopyLogKey then X.copyLog() end
-end))
+end)
 
 table.insert(X.conns, player.CharacterAdded:Connect(bindCharacter))
 if player.Character then task.spawn(bindCharacter, player.Character) end
 
 task.defer(function()
-	if not X.alive then return end
 	local base = card.Position
 	card.Position = UDim2.new(base.X.Scale, base.X.Offset - 300, base.Y.Scale, base.Y.Offset)
 	X.ui.tween(card, 0.65, { Position = base }, Enum.EasingStyle.Back)
@@ -6661,8 +6378,8 @@ task.defer(function()
 	if CONFIG.StartEnabled then setEnabled(true) end
 end)
 
+-- re-run cleanup + remote control (getgenv().SwordBot:Toggle(), :SetEnabled(true), .Config.AttackRange = 5 ...)
 function X.cleanup()
-	X.alive = false
 	for _, c in ipairs(X.conns) do pcall(function() c:Disconnect() end) end
 	X.conns = {}
 	pcall(function() setEnabled(false) end)
@@ -6679,7 +6396,7 @@ if X.genv then
 		SetEnabled = function(_, v) setEnabled(v and true or false) end,
 		IsEnabled = function() return enabled end,
 		SaveProfiles = X.saveProfiles,
-		SetScale = function(_, v)
+		SetScale = function(_, v) -- shrink / grow the whole card live
 			v = math.clamp(tonumber(v) or 1, 0.4, 1.5)
 			CONFIG.UIScale = v
 			X.ui.tween(X.ui.scale, 0.25, { Scale = v }, Enum.EasingStyle.Quint)
