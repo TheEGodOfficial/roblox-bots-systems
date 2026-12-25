@@ -16,7 +16,7 @@ Copyright (c) 2026 E God/Fred
 ----------------------------------------------------------------------
 -- EXECUTOR STEALTH & SERVICE RESOLUTION
 ----------------------------------------------------------------------
-local cloneref = cloneref or (syn and syn.cloneref) or function(obj) return obj end
+local cloneref = cloneref or function(obj) return obj end
 local function safeService(name)
 	local ok, svc = pcall(function() return game:GetService(name) end)
 	if ok and svc then return cloneref(svc) end
@@ -36,7 +36,7 @@ end
 ----------------------------------------------------------------------
 -- CONFIG
 ----------------------------------------------------------------------
-local X = {
+local X: { [string]: any } = {
 	alive = true,
 	conns = {},
 	logBuf = {},
@@ -45,6 +45,7 @@ local X = {
 	saveTimer = 0,
 	uiTag = randomTag(10),
 }
+local dlog = function(_msg: string) end
 local CONFIG = {
 	Keybind = Enum.KeyCode.K,
 	StartEnabled = true,
@@ -548,7 +549,6 @@ local enabled = false
 local character, humanoid, hrp
 
 local target, tChar, tHum, tHrp, profile
-local diedConn
 local history, tVel, lastSample = {}, Vector3.zero, 0
 local targetArmed = false
 
@@ -2179,7 +2179,7 @@ local function pickTarget()
 	return best
 end
 
-local card, dbg, overLog, setLive, dlog, gui, mainPage, paintSwitch, showTarget, switch, trackMode, updateUI
+local card, dbg, overLog, setLive, gui, mainPage, paintSwitch, showTarget, switch, trackMode, updateUI
 local ON, OFF = Color3.fromRGB(16, 230, 160), Color3.fromRGB(52, 62, 82)
 do
 ----------------------------------------------------------------------
@@ -2731,7 +2731,7 @@ do
 			box.FocusLost:Connect(function()
 				local n = tonumber(box.Text)
 				if n and n == n and math.abs(n) < math.huge then
-					if PENDING[key or k] ~= n then dirty = true end
+					if PENDING[k] ~= n then dirty = true end
 					PENDING[k] = n
 				end
 				box.Text = tostring(PENDING[k])
@@ -3492,12 +3492,6 @@ local modeLabels = {
 	Lurking = "Lurking", Feinting = "Feinting", Hopping = "Hop-In", Lunging = "Lunging", Stalking = "Stalking",
 	Backhopping = "Backhop", Baiting = "Baiting", Juking = "Juking",
 }
-local function routeText()
-	if not target then return "no target" end
-	if directOK then return "straight line" end
-	if wps then return string.format("path %d/%d", math.min(wpIdx, #wps), #wps) end
-	return "no path yet"
-end
 local SHORT_MODE = {
 	Idle = "Idle", Wandering = "Wander", Chasing = "Chase", Circling = "Space", Committing = "Attack",
 	Flanking = "Flank", Backstab = "Stab", Retreating = "Retreat", Escaping = "Escape", Lurking = "Lurk",
@@ -4606,7 +4600,7 @@ end
 
 local function findShortcut(pos)
 	local JUMP = Enum.PathWaypointAction.Jump
-	local maxH, reach = jumpStats()
+	local maxH = jumpStats()
 	local feetY = pos.Y - 3
 	local first = wps[wpIdx]
 	if not first or first.Action == JUMP then return nil end
@@ -5237,7 +5231,7 @@ function setTarget(p) -- assigns the forward-declared local above
 						dlog("assist (not my kill): " .. p.Name .. " - " .. why)
 					end
 				end
-			end)
+			end))
 		end
 	else
 		tChar, tHum, tHrp, profile = nil, nil, nil, nil
